@@ -1,0 +1,37 @@
+# Python / Django
+backend/.venv/
+backend/**/__pycache__/
+*.py[cod]
+backend/*.sqlite3
+backend/.pytest_cache/
+backend/.ruff_cache/
+backend/.idea/
+backend/.vscode/
+
+# Environment files
+.env
+.env.*
+!**/.env.example
+
+# Node / Vue
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+frontend/.vite/
+frontend/.eslintcache
+frontend/*.timestamp-*.mjs
+
+# Editors
+.idea/
+.vscode/
+.vs/
+*.suo
+*.user
+
+# OS / logs
+.DS_Store
+Thumbs.db
+*.log
+
+# Tool runtime caches
+**/.github/modernize/

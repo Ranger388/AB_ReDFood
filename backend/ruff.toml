@@ -1,0 +1,11 @@
+target-version = "py313"
+line-length = 88
+
+exclude = [
+    ".venv",
+    "mainapp/migrations",
+]
+
+[lint]
+select = ["E", "F", "I", "UP"]
+ignore = ["E501"]
