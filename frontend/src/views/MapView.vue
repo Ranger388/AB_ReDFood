@@ -1,39 +1,46 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { restaurants } from '@/data/mock'
 import { useRecommendationStore } from '@/stores/recommendation'
 import { useUiStore } from '@/stores/ui'
-import type { Restaurant, RouteMode } from '@/types'
+import type { RouteMode } from '@/types'
+import { formatHours, restaurantMeta } from '@/utils/display'
 
 const store = useRecommendationStore()
 const ui = useUiStore()
 const imageBroken = ref(new Set<string>())
 
 const routeModes: Array<{ key: RouteMode; label: string }> = [
-  { key: 'walk', label: '步行' },
-  { key: 'drive', label: '驾车' },
+  { key: 'walking', label: '步行' },
+  { key: 'driving', label: '驾车' },
   { key: 'transit', label: '公交' },
 ]
 
+const restaurants = computed(() => store.restaurants)
+const selected = computed(() => store.selectedItem)
+
 const mapSource = computed(() => {
-  if (store.degraded) return '24h 缓存 · 降级'
-  return store.routeVisible ? '高德路线 · 演示' : '缓存 + 高德 POI'
+  if (store.mapState?.provider === 'mock') {
+    return store.degraded ? '种子 POI · 降级' : '种子 POI · 演示'
+  }
+  return store.mapState?.available ? '地图服务可用' : '地图暂不可用'
 })
 
 const routeTitle = computed(() =>
-  store.selectedItem ? `星光大道 → ${store.selectedItem.title}` : '星光大道 → 目的地',
+  store.selectedItem ? `当前位置 → ${store.selectedItem.title}` : '当前位置 → 目的地',
 )
 
-const selected = computed<Restaurant | null>(() =>
-  store.selectedItem?.type === 'restaurant' ? store.selectedItem : null,
-)
+const selectionMeta = computed(() => (selected.value ? restaurantMeta(selected.value) : []))
 
 function markImageBroken(id: string) {
   imageBroken.value = new Set([...imageBroken.value, id])
 }
 
 function locate() {
-  ui.toast('当前定位：滨江 · 星光大道。定位失败时会回退到城市中心。')
+  if (!store.hasResults) {
+    ui.toast('先回对话提交一次需求，地图会使用返回餐馆的经纬度绘制点位。')
+    return
+  }
+  ui.toast('当前使用推荐结果中的种子 POI 坐标，尚未接入真实定位服务。')
 }
 </script>
 
@@ -60,14 +67,19 @@ function locate() {
               <svg class="icon"><use href="#i-pin" /></svg>
               定位
             </button>
-            <button class="tool-btn" type="button" @click="store.showRoute()">
+            <button
+              class="tool-btn"
+              type="button"
+              :disabled="!restaurants.length"
+              @click="store.showRoute()"
+            >
               <svg class="icon"><use href="#i-route" /></svg>
               路线
             </button>
           </div>
         </div>
 
-        <div class="user-marker" style="left: 18%; top: 64%">
+        <div class="user-marker" style="left: 50%; top: 50%">
           <span class="user-dot"></span>
           <span class="user-label">你在这里</span>
         </div>
@@ -78,7 +90,7 @@ function locate() {
           class="map-marker"
           :class="{ active: store.selectedRestaurant === item.id }"
           type="button"
-          :style="{ left: `${item.x}%`, top: `${item.y}%` }"
+          :style="store.mapPosition(item)"
           :aria-label="item.title"
           @click.stop="store.selectRestaurant(item.id)"
         >
@@ -87,7 +99,12 @@ function locate() {
 
         <div v-if="store.degraded" class="map-degraded">
           <svg class="icon"><use href="#i-alert" /></svg>
-          <span>高德服务超时，当前显示 24 小时缓存。</span>
+          <span>{{ store.degradedText }}</span>
+        </div>
+
+        <div v-else-if="!store.hasResults" class="map-degraded is-idle">
+          <svg class="icon"><use href="#i-pin" /></svg>
+          <span>尚无推荐点位。回到对话提交需求后，餐馆会按经纬度出现在这里。</span>
         </div>
 
         <div v-if="store.routeVisible && selected" class="route-bar map-route-bar">
@@ -121,15 +138,17 @@ function locate() {
         <div>
           <span class="section-kicker">推荐</span>
           <h2>按位置排序</h2>
-          <p>地图点位与列表同步选中，路线不打断推荐结果。</p>
+          <p>地图点位与列表同步选中，坐标来自本次推荐快照。</p>
         </div>
-        <button class="tool-btn" type="button" @click="store.toggleDegraded()">
-          {{ store.degraded ? '恢复' : '模拟降级' }}
-        </button>
+        <span class="map-source">{{ mapSource }}</span>
       </div>
 
       <div v-if="!store.hasResults" class="map-demo-note">
-        当前展示演示 POI。回到对话提交需求后，这里会同步你的推荐结果。
+        当前没有推荐结果。回到对话提交需求后，这里会同步后端返回的餐馆。
+      </div>
+
+      <div v-else-if="!restaurants.length" class="map-demo-note">
+        这次需求只返回了食谱，没有可展示的餐馆点位。
       </div>
 
       <div class="map-place-list">
@@ -143,8 +162,8 @@ function locate() {
         >
           <span class="map-place-thumb">
             <img
-              v-if="!imageBroken.has(item.id)"
-              :src="item.image"
+              v-if="item.image_url && !imageBroken.has(item.id)"
+              :src="item.image_url"
               :alt="item.title"
               loading="lazy"
               @error="markImageBroken(item.id)"
@@ -153,7 +172,7 @@ function locate() {
           </span>
           <span class="map-place-copy">
             <strong>{{ item.title }}</strong>
-            <small>{{ item.meta.join(' · ') }}</small>
+            <small>{{ restaurantMeta(item).slice(0, 3).join(' · ') }}</small>
             <em>{{ item.reason }}</em>
           </span>
           <span class="map-place-score">{{ Math.round(item.score * 100) }}%</span>
@@ -175,9 +194,9 @@ function locate() {
             <svg class="icon"><use href="#i-x" /></svg>
           </button>
         </div>
-        <p>{{ selected.hours }} · {{ selected.meta[1] }}</p>
+        <p>{{ formatHours(selected.business_hours) }}</p>
         <div class="map-selection-foot">
-          <span>{{ selected.meta.join(' · ') }}</span>
+          <span>{{ selectionMeta.join(' · ') }}</span>
           <button class="primary-btn" type="button" @click="store.showRoute(selected.id)">
             查看路线
           </button>

@@ -6,7 +6,7 @@
 - 数据格式: JSON，SSE 事件使用 `text/event-stream`
 - 命名: 所有 JSON 字段使用 `snake_case`
 - 认证: JWT Bearer；演示环境允许 `X-Demo-User: demo`
-- 当前阶段: 前端已完成 v4 工作台复刻，使用 Mock 数据；后端尚未接入
+- 当前阶段: 前端已完成 v4 工作台复刻并接入 `/api/v1`（推荐、SSE、画像、历史、反馈）；后端主链路可用，`src/data/mock.ts` 已移除
 - 前端路由: `/`、`/map`、`/profile`、`/sessions`、`/sessions/:id`
 
 ## 1. 通用约定
@@ -15,11 +15,13 @@
 
 | Header | 必填 | 说明 |
 |---|---|---|
-| `Authorization` | 是 | `Bearer <access_token>` |
-| `X-Demo-User` | 否 | 演示模式游客身份，后端开启 `DEMO_MODE` 时生效 |
+| `Authorization` | 是* | `Bearer <access_token>`；`DEMO_MODE=true` 时可用 `X-Demo-User` 代替 |
+| `X-Demo-User` | 否 | 演示模式游客身份；与 `Authorization` 二选一，存在 JWT 时优先使用 JWT |
 | `X-Request-Id` | 否 | 客户端请求 ID，便于日志关联 |
 | `Content-Type` | 是 | `application/json`，SSE 请求同样使用 JSON body |
 | `Accept` | 否 | SSE 请求必须为 `text/event-stream` |
+
+开发联调阶段推荐先带 `X-Demo-User: frontend-dev`，不必先实现登录页；接入登录后再切换为 `Authorization: Bearer <access_token>`。
 
 ### 1.2 认证与权限
 
@@ -476,6 +478,7 @@ walking | driving | transit
 - `recipes` 和 `restaurants` 是稳定的结构化字段，不要只返回拼接好的 `items` 文本。
 - `degraded_reasons` 元素格式为 `{code, provider, message, cache_age_s}`。
 - `partial_errors` 元素格式为 `{code, provider, message, recoverable}`。
+- `map_state.provider` 取 `mock` 或 `amap`；当前开发环境默认是 `mock`，前端不得把 Mock 坐标当作真实高德结果。
 - `map_state.reason` 可为 `map_key_missing`、`provider_timeout` 或 `null`。
 - 地图不可用时，`recipes` 和 `restaurants` 仍必须返回。
 
@@ -796,11 +799,9 @@ data: {"session_id":"3e1a6f2c-1a4e-4e71-bf8a-6f1b2c3d4e5f","request_id":"req_01J
 
 #### 6.1.8 心跳
 
-每 15 秒发送一次 SSE 注释，防止代理断开：
+当前版本先同步计算推荐结果，再按事件序列回放，不发送 `: keep-alive` 注释。前端首个事件等待超时建议设为 30 秒，不能假定服务端会周期性发送心跳。
 
-```text
-: keep-alive
-```
+后续改为真实流式执行时，再补每 15 秒一次的 SSE 注释心跳。
 
 ### 6.2 非流式推荐
 
@@ -1223,6 +1224,11 @@ Provider 超时但存在缓存时返回 `200`，`degraded: true`。没有任何�
   ]
 }
 ```
+
+P1 扩展计划：探店记录在现有 `status`、`visited_at`、`note` 基础上增加
+`blogger_name`、`review` 和 `video` 元数据。`video` 只保存 `platform`、
+`title`、`url`、`cover_url`、`published_at`、`duration_s`，不保存视频文件。
+当前版本尚未返回这些扩展字段，前端不得提前依赖。
 
 ### 12.2 更新餐馆状态
 

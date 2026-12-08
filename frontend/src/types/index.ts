@@ -1,75 +1,50 @@
-export type Intent = 'recipe' | 'restaurant' | 'both'
+export type {
+  AgentStatus,
+  ApiErrorPayload,
+  BusinessHours,
+  BusinessStatus,
+  ConstraintSeverity,
+  ConstraintType,
+  ContentLink,
+  DegradedReason,
+  Evidence,
+  FeedbackRequest,
+  FeedbackResponse,
+  FoodItem,
+  GeoPoint,
+  HealthConstraint,
+  Intent,
+  ItemType,
+  MapState,
+  PageResponse,
+  PartialError,
+  RecipeIngredient,
+  RecipeItem,
+  RecipeNutrition,
+  RecipeScoreBreakdown,
+  RestaurantItem,
+  RestaurantScoreBreakdown,
+  ResultFilter,
+  RouteMode,
+  RouteSummary,
+  SessionDetail,
+  SessionFeedback,
+  SessionMessage,
+  SessionSummary,
+  SpiceLevel,
+  TraceEvent,
+  UserProfile,
+} from '@/api/types'
 
-export type ResultFilter = 'all' | 'recipe' | 'restaurant'
+import type { AgentStatus, TraceEvent } from '@/api/types'
 
-export type TraceState = 'pending' | 'running' | 'done'
-
-export interface RecipeCover {
-  tone: 'chili' | 'sage'
-  mark: string
-  kicker: string
-  chips: string[]
-}
-
-export interface Recipe {
-  id: string
-  type: 'recipe'
-  title: string
-  cover: RecipeCover
-  meta: string[]
-  tags: string[]
-  score: number
-  reason: string
-  evidence: string
-  ingredients: string
-  steps: string
-}
-
-export interface RouteCopy {
-  walk: string
-  drive: string
-  transit: string
-}
-
-export interface Restaurant {
-  id: string
-  type: 'restaurant'
-  title: string
-  image: string
-  meta: string[]
-  tags: string[]
-  score: number
-  reason: string
-  evidence: string
-  address: string
-  hours: string
-  x: number
-  y: number
-  route: RouteCopy
-}
-
-export type FoodItem = Recipe | Restaurant
-
-export interface TraceStep {
+export interface TraceStep extends TraceEvent {
   name: string
-  detail: string
-  state: TraceState
+  state: AgentStatus
 }
 
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   text: string
-}
-
-export type RouteMode = keyof RouteCopy
-
-export interface SessionSummary {
-  id: string
-  time: string
-  title: string
-  query: string
-  intent: Intent
-  resultCount: number
-  degraded: boolean
 }

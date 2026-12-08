@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import ProfileForm from '@/components/ProfileForm.vue'
 import { useRecommendationStore } from '@/stores/recommendation'
@@ -10,20 +11,29 @@ const store = useRecommendationStore()
 const profile = useProfileStore()
 const ui = useUiStore()
 
-function apply() {
-  if (!store.lastQuery) {
-    ui.toast(
-      profile.enabledConstraints.length
-        ? `画像已保存：${profile.enabledConstraints.join('、')}`
-        : '画像已保存：暂无健康约束',
-    )
+async function apply() {
+  try {
+    await profile.save()
+    if (!store.lastQuery) {
+      ui.toast(
+        profile.enabledConstraints.length
+          ? `画像已保存：${profile.enabledConstraints.join('、')}`
+          : '画像已保存：暂无健康约束',
+      )
+      void router.push('/')
+      return
+    }
+    ui.toast('画像已更新，正在按新约束重新排序')
+    await store.run(store.lastQuery, { addUser: false })
     void router.push('/')
-    return
+  } catch {
+    ui.toast(profile.error || '画像保存失败')
   }
-  ui.toast('画像已更新，正在按新约束重新排序')
-  void store.run(store.lastQuery, { addUser: false })
-  void router.push('/')
 }
+
+onMounted(() => {
+  void profile.load().catch(() => undefined)
+})
 </script>
 
 <template>

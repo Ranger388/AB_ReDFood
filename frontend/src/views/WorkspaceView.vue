@@ -2,10 +2,11 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import ResultCard from '@/components/ResultCard.vue'
 import ProfileForm from '@/components/ProfileForm.vue'
-import { quickPrompts, recipes, restaurants } from '@/data/mock'
+import { quickPrompts } from '@/data/prompts'
 import { useRecommendationStore } from '@/stores/recommendation'
 import { useProfileStore } from '@/stores/profile'
 import { useUiStore } from '@/stores/ui'
+import { formatHours, ingredientText, restaurantMeta, stepText } from '@/utils/display'
 import type { FoodItem, ResultFilter, RouteMode } from '@/types'
 
 const store = useRecommendationStore()
@@ -23,18 +24,20 @@ const tabs: Array<{ key: ResultFilter; label: string; count: () => number }> = [
 ]
 
 const routeModes: Array<{ key: RouteMode; label: string }> = [
-  { key: 'walk', label: '步行' },
-  { key: 'drive', label: '驾车' },
+  { key: 'walking', label: '步行' },
+  { key: 'driving', label: '驾车' },
   { key: 'transit', label: '公交' },
 ]
 
 const showLoading = computed(() => store.busy && !store.hasResults)
 const mapSource = computed(() => {
-  if (store.degraded) return store.routeVisible ? '24h 缓存 · 降级路线' : '24h 缓存 · 降级'
-  return store.routeVisible ? '高德路线 · 演示' : '缓存 + 高德 POI'
+  if (store.mapState?.provider === 'mock') {
+    return store.degraded ? '种子 POI · 降级' : '种子 POI · 演示'
+  }
+  return store.mapState?.available ? '地图服务可用' : '地图暂不可用'
 })
 const routeTitle = computed(() =>
-  store.selectedItem ? `星光大道 → ${store.selectedItem.title}` : '星光大道 → 目的地',
+  store.selectedItem ? `当前位置 → ${store.selectedItem.title}` : '当前位置 → 目的地',
 )
 
 function scrollChatToBottom() {
@@ -65,30 +68,32 @@ function onComposerKeydown(event: KeyboardEvent) {
 }
 
 function itemOf(id: string): FoodItem | undefined {
-  return recipes.find((item) => item.id === id) ?? restaurants.find((item) => item.id === id)
+  return store.recipes.find((item) => item.id === id) ?? store.restaurants.find((item) => item.id === id)
 }
 
 function onSave(id: string) {
-  store.toggleSave(id)
+  void store.toggleSave(id)
 }
 
 function onReject(id: string) {
-  store.toggleReject(id)
+  void store.toggleReject(id)
 }
 
 function onDetail(id: string) {
   const item = itemOf(id)
   if (!item) return
+  store.recordClick(id)
   if (item.type === 'recipe') {
-    ui.toast(`食材：${item.ingredients}。做法：${item.steps}`)
+    ui.toast(`食材：${ingredientText(item)}。做法：${stepText(item)}`)
   } else {
-    ui.toast(`${item.title} · ${item.address} · 营业时间 ${item.hours}`)
+    ui.toast(`${item.title} · ${item.address} · 营业时间 ${formatHours(item.business_hours)}`)
   }
 }
 
 function onSelect(id: string) {
   const item = itemOf(id)
   if (!item) return
+  store.recordClick(id)
   if (item.type === 'restaurant') {
     store.selectRestaurant(id)
   } else {
@@ -96,24 +101,32 @@ function onSelect(id: string) {
   }
 }
 
-function applyProfile() {
+async function applyProfile() {
   drawerOpen.value = false
-  if (!store.lastQuery) {
-    ui.toast(
-      profile.enabledConstraints.length
-        ? `画像已保存：${profile.enabledConstraints.join('、')}`
-        : '画像已保存：暂无健康约束',
-    )
-    return
+  try {
+    await profile.save()
+    if (!store.lastQuery) {
+      ui.toast(
+        profile.enabledConstraints.length
+          ? `画像已保存：${profile.enabledConstraints.join('、')}`
+          : '画像已保存：暂无健康约束',
+      )
+      return
+    }
+    await store.run(store.lastQuery, { addUser: false })
+  } catch {
+    ui.toast(profile.error || '画像保存失败')
   }
-  void store.run(store.lastQuery, { addUser: false })
 }
 
 function onEscape(event: KeyboardEvent) {
   if (event.key === 'Escape') drawerOpen.value = false
 }
 
-onMounted(() => document.addEventListener('keydown', onEscape))
+onMounted(() => {
+  document.addEventListener('keydown', onEscape)
+  void profile.load().catch(() => undefined)
+})
 onUnmounted(() => document.removeEventListener('keydown', onEscape))
 </script>
 
@@ -235,9 +248,7 @@ onUnmounted(() => document.removeEventListener('keydown', onEscape))
         <div class="trace-head">
           <div class="trace-title"><span class="live-dot"></span> 多 Agent 协作</div>
           <span class="trace-state">{{ store.traceState }}</span>
-          <button class="text-btn" type="button" @click="store.toggleDegraded()">
-            {{ store.degraded ? '恢复服务' : '模拟降级' }}
-          </button>
+          <span class="map-source">{{ store.degraded ? '降级结果' : 'SSE 实时' }}</span>
         </div>
         <div class="trace-steps">
           <div v-if="!store.trace.length" class="trace-placeholder">
@@ -245,7 +256,7 @@ onUnmounted(() => document.removeEventListener('keydown', onEscape))
           </div>
           <div
             v-for="(step, index) in store.trace"
-            :key="step.name"
+            :key="step.agent"
             class="trace-step"
             :class="step.state"
           >
@@ -256,9 +267,9 @@ onUnmounted(() => document.removeEventListener('keydown', onEscape))
         </div>
       </div>
 
-      <div v-if="store.degraded" class="degraded-banner">
+      <div v-if="store.degraded && !store.degradedDismissed" class="degraded-banner">
         <svg class="icon"><use href="#i-alert" /></svg>
-        <span><strong>高德服务超时</strong> 已切换到 24 小时缓存，营业状态可能不是最新。</span>
+        <span><strong>部分服务降级</strong> {{ store.degradedText }}</span>
         <button class="icon-btn" type="button" title="关闭提示" @click="store.dismissDegraded()">
           <svg class="icon"><use href="#i-x" /></svg>
         </button>
@@ -271,6 +282,17 @@ onUnmounted(() => document.removeEventListener('keydown', onEscape))
           </div>
           <h3>正在理解你的需求</h3>
           <p>Supervisor 正在拆解场景，健康硬约束会先于排序执行。</p>
+        </div>
+
+        <div v-else-if="store.errorMessage" class="empty-state">
+          <div class="empty-illustration">
+            <svg class="icon"><use href="#i-alert" /></svg>
+          </div>
+          <h3>推荐服务暂时不可用</h3>
+          <p>{{ store.errorMessage }}</p>
+          <button class="primary-btn" type="button" @click="store.run(store.lastQuery)">
+            重新尝试
+          </button>
         </div>
 
         <div v-else-if="!store.hasResults" class="empty-state">
@@ -291,11 +313,11 @@ onUnmounted(() => document.removeEventListener('keydown', onEscape))
           <section v-if="store.showRecipeGroup" class="result-group">
             <div class="group-head">
               <h3>在家做</h3>
-              <span>{{ recipes.length }} 条食谱 · 已按时间与健康目标排序</span>
+              <span>{{ store.recipes.length }} 条食谱 · 已按时间与健康目标排序</span>
             </div>
             <div class="recipe-grid">
               <ResultCard
-                v-for="item in recipes"
+                v-for="item in store.recipes"
                 :key="item.id"
                 :item="item"
                 :saved="store.isSaved(item.id)"
@@ -312,11 +334,11 @@ onUnmounted(() => document.removeEventListener('keydown', onEscape))
           <section v-if="store.showRestaurantGroup" class="result-group">
             <div class="group-head">
               <h3>出去吃</h3>
-              <span>{{ restaurants.length }} 家餐馆 · 3 km 内 · 已过滤打烊</span>
+              <span>{{ store.restaurants.length }} 家餐馆 · 按位置与营业状态排序</span>
             </div>
             <div class="restaurant-list">
               <ResultCard
-                v-for="item in restaurants"
+                v-for="item in store.restaurants"
                 :key="item.id"
                 :item="item"
                 :saved="store.isSaved(item.id)"
@@ -358,17 +380,17 @@ onUnmounted(() => document.removeEventListener('keydown', onEscape))
             <span class="map-label label-a">星光大道</span>
             <span class="map-label label-b">滨江公园</span>
             <span class="map-label label-c">江南里</span>
-            <div class="user-marker" style="left: 18%; top: 64%">
+            <div class="user-marker" style="left: 50%; top: 50%">
               <span class="user-dot"></span>
               <span class="user-label">你在这里</span>
             </div>
             <button
-              v-for="(item, index) in restaurants"
+              v-for="(item, index) in store.restaurants"
               :key="item.id"
               class="map-marker"
               :class="{ active: store.selectedRestaurant === item.id }"
               type="button"
-              :style="{ left: `${item.x}%`, top: `${item.y}%` }"
+              :style="store.mapPosition(item)"
               :aria-label="item.title"
               @click.stop="store.selectRestaurant(item.id)"
             >
@@ -377,7 +399,7 @@ onUnmounted(() => document.removeEventListener('keydown', onEscape))
 
             <div v-if="store.selectedItem" class="map-popup" @click.stop>
               <strong>{{ store.selectedItem.title }}</strong>
-              <span>{{ store.selectedItem.meta.slice(1).join(' · ') }}</span>
+              <span>{{ restaurantMeta(store.selectedItem).slice(1).join(' · ') }}</span>
               <button type="button" @click="store.showRoute(store.selectedItem.id)">查看路线</button>
             </div>
           </div>

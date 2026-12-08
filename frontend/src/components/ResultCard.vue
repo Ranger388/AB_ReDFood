@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import type { FoodItem } from '@/types'
+import type { FoodItem } from '@/api/types'
+import { recipeCover, recipeMeta, restaurantMeta } from '@/utils/display'
 
 const props = defineProps<{
   item: FoodItem
@@ -25,6 +26,16 @@ const cardClass = computed(() => [
   { selected: props.selected, rejected: props.rejected, readonly: props.readonly },
 ])
 
+const cover = computed(() => (props.item.type === 'recipe' ? recipeCover(props.item) : null))
+const meta = computed(() =>
+  props.item.type === 'recipe' ? recipeMeta(props.item) : restaurantMeta(props.item),
+)
+const evidenceText = computed(() =>
+  props.item.evidence
+    .slice(0, 2)
+    .map((item) => item.label)
+    .join(' · '),
+)
 const scoreText = computed(() => `${Math.round(props.item.score * 100)}% 匹配`)
 
 function onCardClick() {
@@ -34,17 +45,17 @@ function onCardClick() {
 
 <template>
   <article :class="cardClass" :data-id="item.id" :data-type="item.type" @click="onCardClick">
-    <template v-if="item.type === 'recipe'">
+    <template v-if="item.type === 'recipe' && cover">
       <div
         class="recipe-image recipe-cover"
-        :class="`cover-${item.cover.tone}`"
+        :class="`cover-${cover.tone}`"
         role="img"
-        :aria-label="`${item.title}：${item.cover.chips.join('、')}`"
+        :aria-label="`${item.title}：${cover.chips.join('、')}`"
       >
-        <span class="cover-mark" aria-hidden="true">{{ item.cover.mark }}</span>
-        <span class="cover-kicker">{{ item.cover.kicker }}</span>
+        <span class="cover-mark" aria-hidden="true">{{ cover.mark }}</span>
+        <span class="cover-kicker">{{ cover.kicker }}</span>
         <div class="cover-chips">
-          <span v-for="chip in item.cover.chips" :key="chip" class="cover-chip">{{ chip }}</span>
+          <span v-for="chip in cover.chips" :key="chip" class="cover-chip">{{ chip }}</span>
         </div>
       </div>
     </template>
@@ -52,8 +63,8 @@ function onCardClick() {
     <template v-else>
       <div class="restaurant-image">
         <img
-          v-if="!imageBroken"
-          :src="item.image"
+          v-if="item.image_url && !imageBroken"
+          :src="item.image_url"
           :alt="item.title"
           loading="lazy"
           @error="imageBroken = true"
@@ -72,11 +83,11 @@ function onCardClick() {
 
       <div class="meta-row">
         <span
-          v-for="(meta, index) in item.meta"
-          :key="meta"
+          v-for="(entry, index) in meta"
+          :key="entry"
           :class="{ 'status-open': item.type === 'restaurant' && index === 0 }"
         >
-          {{ meta }}
+          {{ entry }}
         </span>
       </div>
 
@@ -85,14 +96,14 @@ function onCardClick() {
           v-for="tag in item.tags"
           :key="tag"
           class="tag"
-          :class="{ health: item.type === 'recipe' && tag === '低脂' }"
+          :class="{ health: item.type === 'recipe' && /低脂|清淡|高纤维/.test(tag) }"
         >
           {{ tag }}
         </span>
       </div>
 
       <p class="reason">{{ item.reason }}</p>
-      <p class="evidence">{{ item.evidence }}</p>
+      <p class="evidence">依据：{{ evidenceText }}</p>
 
       <div v-if="!readonly" class="card-actions" @click.stop>
         <button

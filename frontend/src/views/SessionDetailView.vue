@@ -1,23 +1,68 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ResultCard from '@/components/ResultCard.vue'
-import { intentLabel, mockSessions, recipes, restaurants } from '@/data/mock'
+import { api, ApiClientError } from '@/api/client'
+import type { SessionDetail } from '@/api/types'
 import { useRecommendationStore } from '@/stores/recommendation'
+import { formatDateTime, formatLatency, intentLabel } from '@/utils/display'
 
 const route = useRoute()
 const router = useRouter()
 const store = useRecommendationStore()
 
-const session = computed(() => mockSessions.find((item) => item.id === route.params.id) ?? null)
-const showRecipes = computed(() => session.value !== null && session.value.intent !== 'restaurant')
-const showRestaurants = computed(() => session.value !== null && session.value.intent !== 'recipe')
+const detail = ref<SessionDetail | null>(null)
+const loading = ref(false)
+const error = ref('')
+
+const session = computed(() => detail.value?.session ?? null)
+const result = computed(() => detail.value?.result ?? null)
+const recipes = computed(() => result.value?.recipes ?? [])
+const restaurants = computed(() => result.value?.restaurants ?? [])
+const showRecipes = computed(() => recipes.value.length > 0)
+const showRestaurants = computed(() => restaurants.value.length > 0)
+const degradedText = computed(() => {
+  const reasons = result.value?.degraded_reasons ?? []
+  if (reasons.length) return reasons.map((reason) => reason.message).join('；')
+  return '该会话生成时部分外部服务不可用，快照保留了降级状态。'
+})
+
+async function load() {
+  const id = String(route.params.id ?? '')
+  if (!id) return
+  loading.value = true
+  error.value = ''
+  detail.value = null
+  try {
+    detail.value = await api.getSession(id)
+  } catch (caught) {
+    error.value =
+      caught instanceof ApiClientError && caught.status === 404
+        ? '这条历史记录可能已被删除，或链接不正确。'
+        : caught instanceof ApiClientError
+          ? caught.message
+          : '历史快照加载失败'
+  } finally {
+    loading.value = false
+  }
+}
 
 function rerun() {
   if (!session.value) return
   void store.run(session.value.query)
   void router.push('/')
 }
+
+onMounted(() => {
+  void load()
+})
+
+watch(
+  () => route.params.id,
+  () => {
+    void load()
+  },
+)
 </script>
 
 <template>
@@ -26,35 +71,55 @@ function rerun() {
       <div class="page-head">
         <div>
           <span class="section-kicker">历史快照</span>
-          <h2>{{ session?.title ?? '会话不存在' }}</h2>
+          <h2>{{ session?.title ?? (loading ? '正在读取快照' : '会话不存在') }}</h2>
           <p v-if="session">{{ session.query }}</p>
-          <p v-else>这条历史记录可能已被删除，或链接不正确。</p>
+          <p v-else-if="error">{{ error }}</p>
+          <p v-else>历史详情只回放当时保存的结果，不会重新生成。</p>
         </div>
         <button class="secondary-btn" type="button" @click="router.push('/sessions')">
           返回历史
         </button>
       </div>
 
-      <div v-if="!session" class="snapshot-empty">
+      <div v-if="loading" class="snapshot-empty" data-test="snapshot-loading">
+        <div class="empty-illustration">
+          <svg class="icon"><use href="#i-history" /></svg>
+        </div>
+        <h3>正在读取历史快照</h3>
+        <p>结果直接来自后端保存的原始 payload。</p>
+      </div>
+
+      <div v-else-if="!detail || !session" class="snapshot-empty" data-test="snapshot-empty">
         <div class="empty-illustration">
           <svg class="icon"><use href="#i-history" /></svg>
         </div>
         <h3>没有找到这次会话</h3>
-        <p>历史详情只回放当时保存的结果，不会重新生成。</p>
+        <p>{{ error || '历史详情只回放当时保存的结果，不会重新生成。' }}</p>
       </div>
 
       <template v-else>
         <div class="snapshot-meta">
-          <span class="badge">{{ intentLabel[session.intent] }}</span>
-          <span class="badge">{{ session.resultCount }} 条结果</span>
+          <span class="badge">{{ intentLabel(session.intent) }}</span>
+          <span class="badge">{{ session.result_count }} 条结果</span>
           <span v-if="session.degraded" class="badge is-degraded">降级快照</span>
-          <span class="snapshot-time">{{ session.time }}</span>
+          <span class="badge">{{ formatLatency(session.latency_ms) }}</span>
+          <span class="snapshot-time">{{ formatDateTime(session.created_at) }}</span>
         </div>
 
         <div class="page-body">
           <div class="snapshot-note">
             <svg class="icon"><use href="#i-history" /></svg>
             <span>这是当时的推荐结果快照，画像与模型后续变化不会改写它。</span>
+          </div>
+
+          <div v-if="result?.decision_summary" class="snapshot-note">
+            <svg class="icon"><use href="#i-sparkles" /></svg>
+            <span><strong>当时结论：</strong>{{ result.decision_summary }}</span>
+          </div>
+
+          <div v-if="result?.degraded" class="degraded-banner">
+            <svg class="icon"><use href="#i-alert" /></svg>
+            <span><strong>降级快照</strong> {{ degradedText }}</span>
           </div>
 
           <section v-if="showRecipes" class="detail-group">
@@ -92,6 +157,15 @@ function rerun() {
               />
             </div>
           </section>
+
+          <section v-if="!showRecipes && !showRestaurants" class="snapshot-empty">
+            <div class="empty-illustration">
+              <svg class="icon"><use href="#i-utensils" /></svg>
+            </div>
+            <h3>这次会话没有可展示的结果</h3>
+            <p>快照可能生成失败，原始状态已按后端返回保留。</p>
+          </section>
+
         </div>
 
         <div class="page-foot">
