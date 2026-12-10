@@ -1,14 +1,18 @@
 import math
 import re
+from datetime import UTC, datetime
+from decimal import Decimal
 
 from mainapp.models import Recipe, Restaurant
 from mainapp.providers import (
     GeoPoint,
+    PoiRecord,
     ProviderError,
     get_embedding_provider,
     get_map_provider,
     haversine_m,
 )
+from mainapp.services.visit_records import ensure_visit_records
 
 
 def _cosine(left: list[float], right: list[float]) -> float:
@@ -26,6 +30,42 @@ def _keyword_score(text: str, terms: list[str]) -> float:
         return 0.55
     hits = sum(1 for term in terms if term and term in text)
     return min(1.0, 0.35 + 0.65 * (hits / len(terms)))
+
+
+def _upsert_poi_restaurants(pois: list[PoiRecord]) -> None:
+    now = datetime.now(UTC)
+    for poi in pois:
+        cost = Decimal(str(poi.avg_cost)) if poi.avg_cost is not None else None
+        if cost is None:
+            price_level = "medium"
+        elif cost < 60:
+            price_level = "low"
+        elif cost >= 120:
+            price_level = "high"
+        else:
+            price_level = "medium"
+        restaurant, _ = Restaurant.objects.update_or_create(
+            amap_poi_id=poi.poi_id,
+            defaults={
+                "name": poi.name,
+                "category": poi.category,
+                "address": poi.address,
+                "city": poi.city or "杭州",
+                "lat": poi.lat,
+                "lng": poi.lng,
+                "phone": poi.phone,
+                "rating": poi.rating,
+                "avg_cost": cost,
+                "price_level": price_level,
+                "business_status": poi.business_status,
+                "business_hours": poi.business_hours,
+                "tags": poi.tags,
+                "image_url": poi.image_url,
+                "last_synced_at": poi.updated_at or now,
+                "is_demo": False,
+            },
+        )
+        ensure_visit_records(restaurant)
 
 
 def _terms(query: str) -> list[str]:
@@ -85,8 +125,16 @@ def restaurant_candidates(
     limit: int = 30,
 ) -> list[dict]:
     provider = get_map_provider()
-    provider_pois = provider.search_pois(query, location, radius_m, limit=60)
+    provider_query = (slots.get("cuisine") or "").strip()
+    provider_pois = provider.search_pois(
+        provider_query,
+        location,
+        radius_m,
+        limit=60,
+    )
     provider_ids = {poi.poi_id for poi in provider_pois}
+    if provider_pois:
+        _upsert_poi_restaurants(provider_pois)
 
     qs = Restaurant.objects.all()
     if provider_ids:

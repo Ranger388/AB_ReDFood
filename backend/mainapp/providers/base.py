@@ -44,6 +44,7 @@ class PoiRecord:
     phone: str = ""
     business_hours: list[dict] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
+    image_url: str | None = None
     source: str = "mock"
     updated_at: datetime | None = None
 

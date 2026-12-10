@@ -11,7 +11,13 @@ from .base import (
 from .content import ContentProvider, MockContentProvider, get_content_provider
 from .embedding import EmbeddingProvider, MockEmbeddingProvider, get_embedding_provider
 from .llm import LLMProvider, MockLLMProvider, get_llm_provider
-from .map import MapProvider, MockMapProvider, get_map_provider, haversine_m
+from .map import (
+    AmapMapProvider,
+    MapProvider,
+    MockMapProvider,
+    get_map_provider,
+    haversine_m,
+)
 
 
 def provider_summary() -> dict:
@@ -21,17 +27,26 @@ def provider_summary() -> dict:
             for name in ("llm", "embedding", "map", "content")
         }
 
-    return {
-        "llm": {"mode": settings.LLM_PROVIDER, "healthy": False},
-        "embedding": {"mode": settings.EMBEDDING_PROVIDER, "healthy": False},
-        "map": {"mode": settings.MAP_PROVIDER, "healthy": False},
-        "content": {"mode": settings.CONTENT_PROVIDER, "healthy": False},
+    modes = {
+        "llm": settings.LLM_PROVIDER,
+        "embedding": settings.EMBEDDING_PROVIDER,
+        "map": settings.MAP_PROVIDER,
+        "content": settings.CONTENT_PROVIDER,
     }
+    summary = {
+        name: {"mode": mode, "healthy": mode == "mock"}
+        for name, mode in modes.items()
+    }
+    summary["map"]["healthy"] = settings.MAP_PROVIDER == "mock" or (
+        settings.MAP_PROVIDER == "amap" and bool(settings.AMAP_WEB_KEY)
+    )
+    return summary
 
 
 __all__ = [
     "ContentProvider",
     "ContentRecord",
+    "AmapMapProvider",
     "EmbeddingProvider",
     "GeoPoint",
     "LLMProvider",

@@ -7,8 +7,11 @@ import type {
   RecipeItem,
   RecommendationResult,
   RestaurantItem,
+  RoutePlan,
   RouteMode,
   TraceEvent,
+  VisitRecord,
+  VisitStatus,
 } from '@/api/types'
 import {
   api,
@@ -17,7 +20,7 @@ import {
   type RecommendPayload,
   type SseEvent,
 } from '@/api/client'
-import { mapPosition, routeEstimate } from '@/utils/display'
+import { formatDistance, mapPosition, routeEstimate } from '@/utils/display'
 import { useUiStore } from '@/stores/ui'
 import type { ChatMessage, Intent, ResultFilter, TraceStep } from '@/types'
 
@@ -59,6 +62,14 @@ export const useRecommendationStore = defineStore('recommendation', () => {
   const mapState = ref<MapState | null>(null)
   const errorMessage = ref('')
   const degradedDismissed = ref(false)
+  const visitRecords = ref<VisitRecord[]>([])
+  const visitLoading = ref(false)
+  const visitError = ref('')
+  const userStatus = ref<VisitStatus>('none')
+  const routePlan = ref<RoutePlan | null>(null)
+  const routeLoading = ref(false)
+  const routeError = ref('')
+  const origin = ref({ lat: 30.2084, lng: 120.2115 })
   const saved = reactive(new Set<string>())
   const rejected = reactive(new Set<string>())
   let liveMessageId: string | null = null
@@ -81,9 +92,16 @@ export const useRecommendationStore = defineStore('recommendation', () => {
   const selectedItem = computed(
     () => restaurants.value.find((item) => item.id === selectedRestaurant.value) ?? null,
   )
-  const routeText = computed(() =>
-    selectedItem.value ? routeEstimate(selectedItem.value, routeMode.value).text : '',
-  )
+  const routeText = computed(() => {
+    const plan = routePlan.value
+    if (plan?.distance_m && plan?.duration_s) {
+      const label = { walking: '步行', driving: '驾车', transit: '公交' }[plan.mode]
+      return `${label} ${Math.max(1, Math.round(plan.duration_s / 60))} 分钟 · ${formatDistance(plan.distance_m)}`
+    }
+    return selectedItem.value
+      ? routeEstimate(selectedItem.value, routeMode.value).text
+      : ''
+  })
 
   function pushMessage(role: ChatMessage['role'], text: string): string {
     messageSeed += 1
@@ -204,6 +222,7 @@ export const useRecommendationStore = defineStore('recommendation', () => {
     selectedRestaurant.value = null
     routeMode.value = 'walking'
     routeVisible.value = false
+    clearRestaurantDetail()
     introVisible.value = false
     hasResults.value = false
     recipes.value = []
@@ -332,12 +351,105 @@ export const useRecommendationStore = defineStore('recommendation', () => {
     filter.value = next
   }
 
-  function selectRestaurant(id: string | null) {
-    selectedRestaurant.value = id
-    if (id) routeVisible.value = false
+  function clearRestaurantDetail() {
+    visitRecords.value = []
+    visitError.value = ''
+    visitLoading.value = false
+    userStatus.value = 'none'
+    routePlan.value = null
+    routeError.value = ''
   }
 
-  function showRoute(id?: string) {
+  async function loadRestaurantDetail(id: string) {
+    visitLoading.value = true
+    visitError.value = ''
+    try {
+      const detail = await api.getRestaurant(id)
+      if (selectedRestaurant.value !== id) return
+      visitRecords.value = detail.visit_records
+      userStatus.value = detail.user_status
+    } catch (error) {
+      if (selectedRestaurant.value !== id) return
+      visitError.value =
+        error instanceof Error ? error.message : '探店记录加载失败'
+    } finally {
+      if (selectedRestaurant.value === id) visitLoading.value = false
+    }
+  }
+
+  function selectRestaurant(id: string | null) {
+    selectedRestaurant.value = id
+    routeVisible.value = false
+    clearRestaurantDetail()
+    if (id) void loadRestaurantDetail(id)
+  }
+
+  async function setVisitStatus(status: VisitStatus): Promise<void> {
+    const id = selectedRestaurant.value
+    if (!id) return
+    const previous = userStatus.value
+    const next = previous === status ? 'none' : status
+    userStatus.value = next
+    try {
+      const response = await api.updateRestaurantStatus(id, next)
+      if (selectedRestaurant.value === id) userStatus.value = response.status
+      ui.toast(
+        next === 'want_to_go'
+          ? '已标记想去'
+          : next === 'visited'
+            ? '已标记已去'
+            : '已取消标记',
+      )
+    } catch (error) {
+      if (selectedRestaurant.value === id) userStatus.value = previous
+      ui.toast(error instanceof Error ? error.message : '状态更新失败')
+    }
+  }
+
+  async function loadRoute(): Promise<void> {
+    const item = selectedItem.value
+    const id = selectedRestaurant.value
+    if (!item || !id) return
+    routeLoading.value = true
+    routeError.value = ''
+    try {
+      const plan = await api.planRoute({
+        session_id: sessionId.value || null,
+        origin: {
+          lat: origin.value.lat,
+          lng: origin.value.lng,
+          coord_system: 'gcj02',
+          source: 'browser',
+        },
+        destination: {
+          poi_id: item.amap_poi_id,
+          location: {
+            lat: item.location.lat,
+            lng: item.location.lng,
+            coord_system: 'gcj02',
+            source: 'poi',
+          },
+        },
+        mode: routeMode.value,
+      })
+      if (selectedRestaurant.value !== id) return
+      routePlan.value = plan
+      if (plan.degraded) ui.toast('路线服务暂不可用，已显示本地估算')
+    } catch (error) {
+      if (selectedRestaurant.value !== id) return
+      routePlan.value = null
+      routeError.value =
+        error instanceof Error ? error.message : '路线服务暂不可用'
+    } finally {
+      if (selectedRestaurant.value === id) routeLoading.value = false
+    }
+  }
+
+  function setOrigin(lat: number, lng: number) {
+    origin.value = { lat, lng }
+  }
+
+  async function showRoute(id?: string) {
     if (!restaurants.value.length) {
       ui.toast('当前没有可生成路线的餐馆')
       return
@@ -348,13 +460,17 @@ export const useRecommendationStore = defineStore('recommendation', () => {
     if (!item) return
     selectedRestaurant.value = target
     routeVisible.value = true
-    const modeText = { walking: '步行', driving: '驾车', transit: '公交' }[routeMode.value]
-    ui.toast(`已生成前往「${item.title}」的${modeText}演示路线`)
+    clearRestaurantDetail()
+    void loadRestaurantDetail(target)
+    await loadRoute()
   }
 
   function setRouteMode(mode: RouteMode) {
     routeMode.value = mode
-    if (selectedRestaurant.value) routeVisible.value = true
+    if (selectedRestaurant.value) {
+      routeVisible.value = true
+      void loadRoute()
+    }
   }
 
   function dismissDegraded() {
@@ -370,6 +486,7 @@ export const useRecommendationStore = defineStore('recommendation', () => {
     selectedRestaurant.value = null
     routeVisible.value = false
     routeMode.value = 'walking'
+    clearRestaurantDetail()
     messages.value = []
     introVisible.value = true
     hasResults.value = false
@@ -413,6 +530,14 @@ export const useRecommendationStore = defineStore('recommendation', () => {
     conversationId,
     mapState,
     errorMessage,
+    visitRecords,
+    visitLoading,
+    visitError,
+    userStatus,
+    routePlan,
+    routeLoading,
+    routeError,
+    origin,
     recipeCount,
     restaurantCount,
     totalCount,
@@ -431,6 +556,8 @@ export const useRecommendationStore = defineStore('recommendation', () => {
     recordClick,
     setFilter,
     selectRestaurant,
+    setVisitStatus,
+    setOrigin,
     showRoute,
     setRouteMode,
     dismissDegraded,

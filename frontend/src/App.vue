@@ -2,9 +2,11 @@
 import { computed } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 import { useUiStore } from '@/stores/ui'
+import { useRecommendationStore } from '@/stores/recommendation'
 
 const route = useRoute()
 const ui = useUiStore()
+const recommendation = useRecommendationStore()
 
 const nav = [
   { to: '/', label: '对话', title: '对话推荐', icon: '#i-chat' },
@@ -17,6 +19,12 @@ const title = computed(() => (route.meta.title as string | undefined) ?? '今晚
 const subtitle = computed(
   () => (route.meta.subtitle as string | undefined) ?? '一个入口，同时决定在家做还是出去吃',
 )
+const providerMode = computed(() => {
+  const provider = recommendation.mapState?.provider
+  if (provider === 'amap') return '高德 · 实时'
+  if (provider === 'mock') return 'Mock Provider'
+  return 'Provider 待命'
+})
 </script>
 
 <template>
@@ -140,7 +148,7 @@ const subtitle = computed(
             <span>滨江 · 星光大道</span>
             <span class="chip-meta">3 km</span>
           </button>
-          <span class="mode-chip"><i></i> Mock Provider</span>
+          <span class="mode-chip"><i></i> {{ providerMode }}</span>
         </div>
       </header>
 

@@ -4,9 +4,13 @@ import type {
   HealthConstraint,
   PageResponse,
   RecommendationResult,
+  RestaurantDetail,
+  RoutePlan,
   SessionDetail,
   SessionSummary,
   UserProfile,
+  VisitRecord,
+  VisitStatus,
 } from '@/api/types'
 
 const API_BASE = '/api/v1'
@@ -92,6 +96,18 @@ export interface RecommendPayload {
     include_content?: boolean
     force_refresh?: boolean
   }
+}
+
+export interface RoutePayload {
+  session_id?: string | null
+  origin: { lat: number; lng: number; coord_system?: string; source?: string }
+  destination: {
+    poi_id?: string
+    location?: { lat: number; lng: number; coord_system?: string; source?: string }
+    lat?: number
+    lng?: number
+  }
+  mode: 'walking' | 'driving' | 'transit'
 }
 
 export interface SseEvent {
@@ -270,5 +286,33 @@ export const api = {
 
   getSession(id: string): Promise<SessionDetail> {
     return request<SessionDetail>(`/sessions/${id}`)
+  },
+
+  getRestaurant(id: string): Promise<RestaurantDetail> {
+    const numericId = id.replace(/^rest-/, '')
+    return request<RestaurantDetail>(`/restaurants/${numericId}`)
+  },
+
+  getVisitRecords(id: string): Promise<{ items: VisitRecord[] }> {
+    const numericId = id.replace(/^rest-/, '')
+    return request<{ items: VisitRecord[] }>(`/restaurants/${numericId}/visit-records`)
+  },
+
+  updateRestaurantStatus(
+    id: string,
+    status: VisitStatus,
+  ): Promise<{ restaurant_id: string; status: VisitStatus; updated_at: string }> {
+    const numericId = id.replace(/^rest-/, '')
+    return request(`/restaurants/${numericId}/status`, {
+      method: 'PUT',
+      body: JSON.stringify({ status }),
+    })
+  },
+
+  planRoute(payload: RoutePayload): Promise<RoutePlan> {
+    return request<RoutePlan>('/geo/route', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
   },
 }

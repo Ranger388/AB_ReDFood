@@ -16,6 +16,7 @@ from mainapp.models import (
 from mainapp.providers.embedding import MockEmbeddingProvider
 from mainapp.providers.map import MOCK_POIS
 from mainapp.services.profile import ensure_profile
+from mainapp.services.visit_records import ensure_visit_records
 
 ALLERGENS = {
     "peanut": "花生",
@@ -258,10 +259,11 @@ class Command(BaseCommand):
                 recipe_count += 1
 
         restaurant_count = 0
+        visit_count = 0
         for poi in MOCK_POIS:
             cost = Decimal(str(poi.avg_cost or 0))
             price_level = "low" if cost < 60 else "high" if cost >= 120 else "medium"
-            Restaurant.objects.update_or_create(
+            restaurant, _ = Restaurant.objects.update_or_create(
                 amap_poi_id=poi.poi_id,
                 defaults={
                     "name": poi.name,
@@ -281,6 +283,7 @@ class Command(BaseCommand):
                     "is_demo": True,
                 },
             )
+            visit_count += ensure_visit_records(restaurant)
             restaurant_count += 1
 
         user_model = get_user_model()
@@ -295,6 +298,7 @@ class Command(BaseCommand):
 
         self.stdout.write(
             self.style.SUCCESS(
-                f"Seeded {recipe_count} recipes, {restaurant_count} restaurants."
+                f"Seeded {recipe_count} recipes, {restaurant_count} restaurants, "
+                f"{visit_count} visit records."
             )
         )

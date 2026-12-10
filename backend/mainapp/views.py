@@ -24,7 +24,6 @@ from .models import (
     RecommendationSession,
     Restaurant,
     RestaurantState,
-    RestaurantVisitRecord,
 )
 from .providers import ProviderError, get_content_provider, provider_summary
 from .serializers import (
@@ -55,6 +54,7 @@ from .services.payloads import (
     recipe_payload,
     restaurant_payload,
     session_summary,
+    visit_record_payload,
 )
 from .services.profile import ensure_profile
 from .services.recommendation import run_recommendation
@@ -557,18 +557,13 @@ def restaurant_detail(request, restaurant_id: int):
         GeoPoint(restaurant.lat, restaurant.lng),
     )
     content_links = _restaurant_content_links(restaurant)
+    state = RestaurantState.objects.filter(
+        user=request.user,
+        restaurant=restaurant,
+    ).first()
     visits = [
-        {
-            "id": f"visit_{item.pk}",
-            "restaurant_id": f"rest-{restaurant.pk}",
-            "status": item.status,
-            "visited_at": iso_datetime(item.visited_at),
-            "note": item.note,
-        }
-        for item in RestaurantVisitRecord.objects.filter(
-            user=request.user,
-            restaurant=restaurant,
-        )
+        visit_record_payload(item)
+        for item in restaurant.visit_records.all()
     ]
     return Response(
         {
@@ -595,6 +590,7 @@ def restaurant_detail(request, restaurant_id: int):
             ),
             "content_links": content_links,
             "visit_records": visits,
+            "user_status": state.visit_status if state else "none",
         }
     )
 
@@ -717,17 +713,8 @@ def restaurant_visit_records(request, restaurant_id: int):
     if restaurant is None:
         raise ApiError("NOT_FOUND", "餐馆不存在", status_code=404)
     items = [
-        {
-            "id": f"visit_{item.pk}",
-            "restaurant_id": f"rest-{restaurant.pk}",
-            "status": item.status,
-            "visited_at": iso_datetime(item.visited_at),
-            "note": item.note,
-        }
-        for item in RestaurantVisitRecord.objects.filter(
-            user=request.user,
-            restaurant=restaurant,
-        )
+        visit_record_payload(item)
+        for item in restaurant.visit_records.all()
     ]
     return Response({"items": items})
 

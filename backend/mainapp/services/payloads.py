@@ -82,6 +82,19 @@ def content_link_payload(record: ContentRecord) -> dict:
     }
 
 
+def visit_record_payload(record) -> dict:
+    return {
+        "id": f"visit_{record.pk}",
+        "restaurant_id": f"rest-{record.restaurant_id}",
+        "status": record.status,
+        "blogger_name": record.blogger_name,
+        "visited_at": iso_datetime(record.visited_at),
+        "rating": record.rating,
+        "review": record.review,
+        "video": record.video or None,
+    }
+
+
 def recipe_payload(
     recipe,
     *,

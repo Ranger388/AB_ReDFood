@@ -4,7 +4,8 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.core.cache import cache
+from django.test import TestCase, override_settings
 
 from mainapp.models import (
     Allergen,
@@ -18,8 +19,11 @@ from mainapp.models import (
     RecommendationSession,
     Restaurant,
     RestaurantState,
+    RestaurantVisitRecord,
 )
 from mainapp.providers import (
+    AmapMapProvider,
+    GeoPoint,
     MockEmbeddingProvider,
     ProviderTimeout,
     ProviderUnavailable,
@@ -30,6 +34,13 @@ from mainapp.services.profile import ensure_profile
 from mainapp.services.ranking import rank_restaurants
 
 
+@override_settings(
+    PROVIDER_MODE="mock",
+    LLM_PROVIDER="mock",
+    EMBEDDING_PROVIDER="mock",
+    MAP_PROVIDER="mock",
+    CONTENT_PROVIDER="mock",
+)
 class ApiBaseTest(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -843,3 +854,122 @@ class DetailAndGeoTests(ApiBaseTest):
         )
         self.assertEqual(metrics.status_code, 200)
         self.assertEqual(metrics.json()["sessions_total"], 1)
+
+    def test_visit_records_include_blogger_review_and_video(self):
+        RestaurantVisitRecord.objects.create(
+            restaurant=self.restaurant_a,
+            blogger_name="阿岚吃杭州",
+            visited_at=datetime(2026, 11, 2, 12, 0, tzinfo=UTC),
+            rating=5,
+            review="招牌菜稳定，晚市排队约二十分钟。",
+            video={
+                "platform": "bilibili",
+                "title": "巷里川小馆 探店",
+                "url": "https://search.bilibili.com/all?keyword=巷里川小馆",
+                "cover_url": None,
+                "published_at": "2026-11-03T12:00:00Z",
+                "duration_s": 486,
+            },
+        )
+        response = self.client.get(
+            f"/api/v1/restaurants/{self.restaurant_a.pk}/visit-records",
+            **self.auth_headers(),
+        )
+        self.assertEqual(response.status_code, 200)
+        item = response.json()["items"][0]
+        self.assertEqual(item["blogger_name"], "阿岚吃杭州")
+        self.assertEqual(item["rating"], 5)
+        self.assertIn("招牌菜稳定", item["review"])
+        self.assertEqual(item["video"]["platform"], "bilibili")
+        self.assertTrue(item["video"]["url"].startswith("https://search.bilibili.com/"))
+
+        detail = self.client.get(
+            f"/api/v1/restaurants/{self.restaurant_a.pk}",
+            **self.auth_headers(),
+        )
+        self.assertEqual(detail.json()["user_status"], "none")
+        self.assertEqual(len(detail.json()["visit_records"]), 1)
+
+
+class AmapProviderTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_search_normalizes_amap_poi(self):
+        provider = AmapMapProvider(key="test-key", timeout=1, city="杭州")
+        payload = {
+            "status": "1",
+            "pois": [
+                {
+                    "id": "B0AMAP0001",
+                    "name": "江南小馆",
+                    "type": "餐饮服务;中餐厅;江浙菜",
+                    "address": "滨江区江南大道 1 号",
+                    "location": "120.211500,30.208400",
+                    "cityname": "杭州市",
+                    "tel": "0571-88000000",
+                    "tag": "包间,适合聚餐",
+                    "biz_ext": {
+                        "rating": "4.7",
+                        "cost": "88.00",
+                        "open_time": "10:30-14:00;17:00-22:00",
+                    },
+                    "photos": [{"url": "https://example.com/cover.jpg"}],
+                }
+            ],
+        }
+        with patch.object(provider, "_get_json", return_value=payload):
+            pois = provider.search_pois(
+                "",
+                GeoPoint(30.2084, 120.2115),
+                3000,
+            )
+        self.assertEqual(len(pois), 1)
+        poi = pois[0]
+        self.assertEqual(poi.poi_id, "B0AMAP0001")
+        self.assertEqual(poi.category, "江浙菜")
+        self.assertAlmostEqual(poi.lat, 30.2084)
+        self.assertAlmostEqual(poi.lng, 120.2115)
+        self.assertEqual(poi.rating, 4.7)
+        self.assertEqual(poi.avg_cost, 88.0)
+        self.assertEqual(poi.image_url, "https://example.com/cover.jpg")
+        self.assertEqual(len(poi.business_hours), 2)
+        self.assertEqual(poi.source, "amap")
+
+    def test_route_normalizes_polyline_and_steps(self):
+        provider = AmapMapProvider(key="test-key", timeout=1)
+        payload = {
+            "status": "1",
+            "route": {
+                "paths": [
+                    {
+                        "distance": "820",
+                        "duration": "600",
+                        "steps": [
+                            {
+                                "instruction": "向东步行 300 米",
+                                "distance": "300",
+                                "duration": "240",
+                                "polyline": "120.211500,30.208400;120.214000,30.208400",
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+        with patch.object(provider, "_get_json", return_value=payload):
+            route = provider.plan_route(
+                GeoPoint(30.2084, 120.2115),
+                GeoPoint(30.2085, 120.2140),
+                "walking",
+            )
+        self.assertEqual(route.distance_m, 820)
+        self.assertEqual(route.duration_s, 600)
+        self.assertEqual(route.source, "amap")
+        self.assertIn("120.211500,30.208400", route.polyline)
+        self.assertEqual(route.steps[0]["instruction"], "向东步行 300 米")
+
+    def test_missing_key_raises_unavailable(self):
+        provider = AmapMapProvider(key="", timeout=1)
+        with self.assertRaises(ProviderUnavailable):
+            provider.search_pois("", GeoPoint(30.2084, 120.2115), 3000)

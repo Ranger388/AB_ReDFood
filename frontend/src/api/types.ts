@@ -119,6 +119,53 @@ export interface ContentLink {
   fetched_at: string | null
 }
 
+export type VisitStatus = 'none' | 'want_to_go' | 'visited' | 'favorite'
+
+export interface VisitVideo {
+  platform: string
+  title: string
+  url: string
+  cover_url: string | null
+  published_at: string | null
+  duration_s: number | null
+}
+
+export interface VisitRecord {
+  id: string
+  restaurant_id: string
+  status: 'visited'
+  blogger_name: string
+  visited_at: string | null
+  rating: number | null
+  review: string
+  video: VisitVideo | null
+}
+
+export interface RestaurantDetail {
+  item: RestaurantItem
+  content_links: ContentLink[]
+  visit_records: VisitRecord[]
+  user_status: VisitStatus
+}
+
+export interface RouteStep {
+  instruction: string
+  distance_m: number
+  duration_s: number
+}
+
+export interface RoutePlan {
+  route_id: string | null
+  mode: RouteMode
+  distance_m: number | null
+  duration_s: number | null
+  polyline: string | null
+  steps: RouteStep[]
+  source: string
+  degraded: boolean
+  error?: { code: string; message: string }
+}
+
 export interface DataFreshness {
   source_updated_at: string | null
   is_cached: boolean

@@ -1,9 +1,17 @@
+import hashlib
+import json
 import math
 import re
 from datetime import UTC, datetime
+from datetime import time as dt_time
 from typing import Protocol
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.core.cache import cache
 
 from .base import (
     GeoPoint,
@@ -182,7 +190,294 @@ class MockMapProvider:
         )
 
 
+AMAP_BASE = "https://restapi.amap.com/v3"
+
+
+class AmapMapProvider:
+    name = "amap"
+
+    def __init__(
+        self,
+        key: str | None = None,
+        timeout: float | None = None,
+        city: str | None = None,
+    ):
+        self.key = (key if key is not None else settings.AMAP_WEB_KEY).strip()
+        self.timeout = timeout or getattr(settings, "AMAP_TIMEOUT", 4.0)
+        self.city = city or getattr(settings, "AMAP_DEFAULT_CITY", "杭州")
+
+    @staticmethod
+    def _cache_key(prefix: str, params: dict) -> str:
+        raw = json.dumps(params, sort_keys=True, ensure_ascii=False)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+        return f"amap:{prefix}:{digest}"
+
+    def _get_json(self, path: str, params: dict) -> dict:
+        if not self.key:
+            raise ProviderUnavailable("高德 Web 服务 key 未配置", provider="amap")
+        query = urlencode({**params, "key": self.key, "output": "json"})
+        request = Request(
+            f"{AMAP_BASE}{path}?{query}",
+            headers={"User-Agent": "ReDFood/0.1"},
+        )
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (HTTPError, URLError, TimeoutError) as exc:
+            raise ProviderTimeout("高德服务请求超时", provider="amap") from exc
+        except json.JSONDecodeError as exc:
+            raise ProviderUnavailable(
+                "高德服务返回了无法解析的数据",
+                provider="amap",
+            ) from exc
+        if str(payload.get("status", "0")) != "1":
+            message = str(payload.get("info") or "高德服务返回错误")
+            raise ProviderUnavailable(message, provider="amap")
+        return payload
+
+    def search_pois(
+        self,
+        query: str,
+        location: GeoPoint,
+        radius_m: int,
+        *,
+        limit: int = 40,
+    ) -> list[PoiRecord]:
+        safe_limit = max(1, min(limit, 50))
+        params = {
+            "location": f"{location.lng:.6f},{location.lat:.6f}",
+            "radius": int(radius_m),
+            "types": "050000",
+            "offset": 25,
+            "page": 1,
+            "extensions": "all",
+            "sortrule": "distance",
+        }
+        if query.strip():
+            params["keywords"] = query.strip()
+        cache_key = self._cache_key("poi", {**params, "limit": safe_limit})
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        pois: list[PoiRecord] = []
+        seen: set[str] = set()
+        for page in range(1, 3):
+            params["page"] = page
+            payload = self._get_json("/place/around", params)
+            raw_items = payload.get("pois") or []
+            for raw in raw_items:
+                poi = self._parse_poi(raw)
+                if poi is None or poi.poi_id in seen:
+                    continue
+                seen.add(poi.poi_id)
+                pois.append(poi)
+            if len(raw_items) < 25 or len(pois) >= safe_limit:
+                break
+        result = pois[:safe_limit]
+        cache.set(cache_key, result, 300)
+        return result
+
+    def plan_route(
+        self,
+        origin: GeoPoint,
+        destination: GeoPoint,
+        mode: str,
+    ) -> RouteRecord:
+        paths = {
+            "walking": "/direction/walking",
+            "driving": "/direction/driving",
+            "transit": "/direction/transit/integrated",
+        }
+        if mode not in paths:
+            raise ProviderTimeout("不支持的路线方式", provider=self.name)
+        params = {
+            "origin": f"{origin.lng:.6f},{origin.lat:.6f}",
+            "destination": f"{destination.lng:.6f},{destination.lat:.6f}",
+        }
+        if mode == "transit":
+            params["city"] = self.city
+        cache_key = self._cache_key("route", {**params, "mode": mode})
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        payload = self._get_json(paths[mode], params)
+        route = payload.get("route") or {}
+        items = route.get("transits" if mode == "transit" else "paths") or []
+        if not items:
+            raise ProviderUnavailable("高德未返回可用路线", provider=self.name)
+        item = items[0]
+        distance_m = int(float(item.get("distance") or 0))
+        duration_s = int(float(item.get("duration") or 0))
+        if mode == "transit":
+            steps, polyline = self._transit_steps(item)
+        else:
+            steps, polyline = self._path_steps(item)
+        result = RouteRecord(
+            mode=mode,
+            distance_m=max(distance_m, 1),
+            duration_s=max(duration_s, 1),
+            polyline=polyline,
+            steps=steps,
+            source="amap",
+        )
+        cache.set(cache_key, result, 300)
+        return result
+
+    @classmethod
+    def _parse_poi(cls, raw: dict) -> PoiRecord | None:
+        point = cls._parse_location(raw.get("location"))
+        if point is None:
+            return None
+        biz_ext = raw.get("biz_ext")
+        if not isinstance(biz_ext, dict):
+            biz_ext = {}
+        hours = cls._parse_hours(biz_ext.get("open_time"))
+        type_text = str(raw.get("type") or "").strip()
+        category = type_text.split(";")[-1] if type_text else "餐馆"
+        tag_text = str(raw.get("tag") or "")
+        tags = [tag.strip() for tag in tag_text.split(",") if tag.strip()]
+        if category and category not in tags:
+            tags.insert(0, category)
+        photos = raw.get("photos")
+        image_url = None
+        if isinstance(photos, list) and photos:
+            first = photos[0]
+            if isinstance(first, dict):
+                image_url = first.get("url") or None
+        return PoiRecord(
+            poi_id=str(raw.get("id") or ""),
+            name=str(raw.get("name") or "未命名餐馆"),
+            category=category,
+            address=str(raw.get("address") or ""),
+            city=str(raw.get("cityname") or raw.get("pname") or "杭州"),
+            lat=point[0],
+            lng=point[1],
+            rating=cls._to_float(biz_ext.get("rating")),
+            avg_cost=cls._to_float(biz_ext.get("cost")),
+            business_status=cls._status_from_hours(hours),
+            phone=str(raw.get("tel") or ""),
+            business_hours=hours,
+            tags=tags[:8],
+            image_url=image_url,
+            source="amap",
+            updated_at=datetime.now(UTC),
+        )
+
+    @staticmethod
+    def _parse_location(value: object) -> tuple[float, float] | None:
+        try:
+            lng_text, lat_text = str(value).split(",")[:2]
+            return float(lat_text), float(lng_text)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _to_float(value: object) -> float | None:
+        try:
+            text = str(value).strip()
+            return float(text) if text else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _parse_hours(value: object) -> list[dict]:
+        text = str(value or "").strip()
+        if not text:
+            return []
+        hours: list[dict] = []
+        for match in re.finditer(
+            r"(\d{1,2}:\d{2})\s*[-~至]\s*(\d{1,2}:\d{2})",
+            text,
+        ):
+            hours.append(
+                {
+                    "days": "mon-sun",
+                    "open": match.group(1),
+                    "close": match.group(2),
+                }
+            )
+        return hours
+
+    @staticmethod
+    def _status_from_hours(hours: list[dict]) -> str:
+        if not hours:
+            return "unknown"
+        now = datetime.now(ZoneInfo("Asia/Shanghai")).time()
+        valid = 0
+        for item in hours:
+            try:
+                start = dt_time.fromisoformat(item["open"])
+                end = dt_time.fromisoformat(item["close"])
+            except ValueError:
+                continue
+            valid += 1
+            if start <= end and start <= now <= end:
+                return "open"
+            if start > end and (now >= start or now <= end):
+                return "open"
+        return "closed" if valid else "unknown"
+
+    @staticmethod
+    def _path_steps(path: dict) -> tuple[list[dict], str]:
+        steps: list[dict] = []
+        polylines: list[str] = []
+        for step in path.get("steps") or []:
+            instruction = str(step.get("instruction") or "")
+            if instruction:
+                steps.append(
+                    {
+                        "instruction": instruction,
+                        "distance_m": int(float(step.get("distance") or 0)),
+                        "duration_s": int(float(step.get("duration") or 0)),
+                    }
+                )
+            polyline = str(step.get("polyline") or "").strip()
+            if polyline:
+                polylines.append(polyline)
+        return steps, ";".join(polylines)
+
+    @classmethod
+    def _transit_steps(cls, transit: dict) -> tuple[list[dict], str]:
+        steps: list[dict] = []
+        polylines: list[str] = []
+        for segment in transit.get("segments") or []:
+            walking = segment.get("walking") or {}
+            for step in walking.get("steps") or []:
+                instruction = str(step.get("instruction") or "")
+                if instruction:
+                    steps.append(
+                        {
+                            "instruction": instruction,
+                            "distance_m": int(float(step.get("distance") or 0)),
+                            "duration_s": int(float(step.get("duration") or 0)),
+                        }
+                    )
+                polyline = str(step.get("polyline") or "").strip()
+                if polyline:
+                    polylines.append(polyline)
+            bus = segment.get("bus") or {}
+            for line in bus.get("buslines") or []:
+                name = str(line.get("name") or "公交")
+                steps.append(
+                    {
+                        "instruction": f"乘坐 {name}",
+                        "distance_m": int(float(line.get("distance") or 0)),
+                        "duration_s": 0,
+                    }
+                )
+                polyline = str(line.get("polyline") or "").strip()
+                if polyline:
+                    polylines.append(polyline)
+        return steps, ";".join(polylines)
+
+
 def get_map_provider() -> MapProvider:
-    if settings.PROVIDER_MODE == "mock" or settings.MAP_PROVIDER == "mock":
+    if settings.PROVIDER_MODE == "mock":
         return MockMapProvider()
+    if settings.MAP_PROVIDER == "amap":
+        if not settings.AMAP_WEB_KEY:
+            raise ProviderUnavailable("高德 Web 服务 key 未配置", provider="amap")
+        return AmapMapProvider()
     raise ProviderUnavailable("真实高德 Map Provider 尚未配置", provider="map")

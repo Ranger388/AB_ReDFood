@@ -1,23 +1,24 @@
-# 前端对接开发交接说明（M2 首切片）
+# 前端对接开发交接说明（M3 地图与探店切片）
 
 > 基线文档：`code/docs/api.md`（v1.0）
 > 交接日期：2026-12-08
-> 后端状态：`/api/v1` 主链路已实现并通过 29 个测试
-> 前端状态：M2 首切片已接入（推荐 + SSE + 画像 + 历史 + 反馈），`src/data/mock.ts` 已移除
+> 后端状态：`/api/v1` 主链路、真实高德 POI/路线、探店记录已实现并通过 33 个测试
+> 前端状态：推荐 + SSE + 画像 + 历史 + 反馈 + 高德地图 + 探店详情已接入，`src/data/mock.ts` 已移除
 
 ## 1. 本次目标
 
-先完成一条真实纵向切片，不追求一次接完全部页面：
+在已完成的 M2 纵切基础上，打通地图与探店切片：
 
 ```text
-输入 query
--> POST /api/v1/chat/stream
--> session / agent_status / intent / token / result / done
--> 结果卡与 Agent 轨迹使用真实数据
--> 反馈落库
+真实推荐结果
+-> 侧边栏切换地图主画布
+-> 高德底图与餐馆 POI
+-> 选中 POI 查看餐馆详情
+-> 种子探店博主、时间、评价、B 站外链
+-> 想去/已去状态与真实路线
 ```
 
-完成后再依次接画像、历史会话、地图页和指标。
+视频只跳转 B 站，不在本站播放、下载或转码；探店记录当前只用种子数据演示，不提供录入界面。
 
 ## 2. 运行方式
 
@@ -97,9 +98,11 @@ src/stores/recommendation.ts
 
 ## 7. 地图与探店记录边界
 
-- 当前 `map_state.provider` 为 `mock`，坐标来自种子数据，不是真实高德结果。
-- 地图页可以先用 v4 视觉骨架渲染 `restaurants[].location.lat/lng` 的 POI，但不得宣称已接真实高德。
-- 探店记录当前只有 `status`、`visited_at`、`note`；`blogger_name`、`review`、`video` 只是 P1 规划，前端不得提前依赖。
+- `map_state.provider` 在真实模式下为 `amap`，POI 坐标来自高德 Web 服务；高德失败时回退种子餐馆并返回 `degraded=true`。
+- 前端通过 `VITE_AMAP_JS_KEY` 加载高德 JS API。没有 Key 或脚本加载失败时保留 v4 种子地图，不得白屏。
+- 餐馆详情返回 `visit_records[]` 与 `user_status`。每条记录包含 `blogger_name`、`visited_at`、`rating`、`review`、`video`。
+- `video.url` 只用于外链到 B 站；前端不得代理视频流或保存视频文件。
+- “想去/已去”调用 `PUT /restaurants/{id}/status`，只影响餐馆域，不影响食谱推荐。
 
 ## 8. 错误与降级
 
@@ -116,7 +119,10 @@ src/stores/recommendation.ts
 4. Provider 降级时仍展示结果，并出现降级提示。
 5. 历史详情读取保存的快照，修改画像后旧会话内容不变。
 6. 重复反馈返回幂等结果，不重复计数。
-7. `npx vitest run --pool=threads` 与 `npx vue-tsc --build` 通过。
+7. 地图显示真实 POI，点击列表与 POI 均能打开同一餐馆详情。
+8. 探店记录、想去/已去和 B 站外链可正常使用。
+9. 路线请求返回 `200`，前端显示路线摘要与折线；Provider 失败时保留餐馆列表。
+10. `npx vitest run --pool=threads`、`npx vue-tsc --build` 与 `npx vite build` 通过。
 
 ## 10. 变更纪律
 

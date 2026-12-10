@@ -507,17 +507,18 @@ class RoutePlan(models.Model):
 
 
 class RestaurantVisitRecord(models.Model):
-    user = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
-        related_name="restaurant_visits",
-    )
     restaurant = models.ForeignKey(
         Restaurant,
         on_delete=models.CASCADE,
         related_name="visit_records",
     )
     status = models.CharField(max_length=20, default="visited")
+    blogger_name = models.CharField(max_length=80, blank=True)
     visited_at = models.DateTimeField(null=True, blank=True)
-    note = models.CharField(max_length=240, blank=True)
+    rating = models.PositiveSmallIntegerField(null=True, blank=True)
+    review = models.TextField(blank=True)
+    video = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-visited_at", "-id"]

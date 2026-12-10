@@ -6,7 +6,7 @@
 - 数据格式: JSON，SSE 事件使用 `text/event-stream`
 - 命名: 所有 JSON 字段使用 `snake_case`
 - 认证: JWT Bearer；演示环境允许 `X-Demo-User: demo`
-- 当前阶段: 前端已完成 v4 工作台复刻并接入 `/api/v1`（推荐、SSE、画像、历史、反馈）；后端主链路可用，`src/data/mock.ts` 已移除
+- 当前阶段: 前端已接入 `/api/v1`（推荐、SSE、画像、历史、反馈、高德地图与探店详情）；后端真实 POI/路线链路可用，`src/data/mock.ts` 已移除
 - 前端路由: `/`、`/map`、`/profile`、`/sessions`、`/sessions/:id`
 
 ## 1. 通用约定
@@ -973,11 +973,34 @@ data: {"session_id":"3e1a6f2c-1a4e-4e71-bf8a-6f1b2c3d4e5f","request_id":"req_01J
 {
   "item": {},
   "content_links": [],
-  "visit_records": []
+  "visit_records": [
+    {
+      "id": "visit_21",
+      "restaurant_id": "rest-9a21c4",
+      "status": "visited",
+      "blogger_name": "小满探店",
+      "visited_at": "2026-11-22T00:00:00Z",
+      "rating": 4,
+      "review": "环境安静，靠窗位置适合聊天，人均比菜单预估略高。",
+      "video": {
+        "platform": "bilibili",
+        "title": "巷里川小馆 探店｜小满探店",
+        "url": "https://search.bilibili.com/all?keyword=%E5%B7%B7%E9%87%8C%E5%B7%9D%E5%B0%8F%E9%A6%86%20%E6%8E%A2%E5%BA%97",
+        "cover_url": null,
+        "published_at": "2026-11-22T12:00:00Z",
+        "duration_s": 642
+      }
+    }
+  ],
+  "user_status": "want_to_go"
 }
 ```
 
-`item` 为完整 `RestaurantItem`。`visit_records` 属于 P1，未实现时返回 `[]`。
+`item` 为完整 `RestaurantItem`。`visit_records` 按探店时间倒序返回，没有记录时为 `[]`。
+`user_status` 取 `none | want_to_go | visited | favorite`，是当前演示用户对该餐馆的状态。
+
+探店记录当前由种子数据生成，用于演示博主、评价和视频元数据。`video.url` 指向 B 站搜索页或原视频页，
+前端只做外链跳转，不做站内播放、下载或转码。
 
 ### 9.3 内容链接
 
@@ -1068,6 +1091,13 @@ data: {"session_id":"3e1a6f2c-1a4e-4e71-bf8a-6f1b2c3d4e5f","request_id":"req_01J
 `source` 取 `mock`、`amap`、`seed` 或 `cache`，表示本次 POI 数据实际来自哪里。
 
 `location_fallback: true` 时前端显示“未获取到定位，已使用城市中心”，并保留列表结果。
+
+当 `PROVIDER_MODE=live` 且 `MAP_PROVIDER=amap` 时，后端使用高德 Web 服务 Key 查询真实周边 POI；
+查询成功后会同步写入本地 `Restaurant` 表。高德超时或额度错误时返回本地种子餐馆，并设置
+`source=seed`、`degraded=true`，推荐主链路不会因此返回 500。
+
+前端高德 JS API 使用独立的 `VITE_AMAP_JS_KEY`；如控制台启用了安全密钥，同时配置
+`VITE_AMAP_JS_SECURITY_CODE`。前端不得读取或保存高德 Web 服务 Key。
 
 ### 10.2 路线规划
 
@@ -1203,7 +1233,7 @@ Provider 超时但存在缓存时返回 `200`，`degraded: true`。没有任何�
 
 该接口用于演示和论文图表，不替代生产监控。
 
-## 12. P1 扩展
+## 12. P1 扩展（已实现）
 
 以下接口不阻塞首版联调，但字段命名必须与本文档一致。
 
@@ -1215,20 +1245,28 @@ Provider 超时但存在缓存时返回 `200`，`degraded: true`。没有任何�
 {
   "items": [
     {
-      "id": "visit_01",
+      "id": "visit_21",
       "restaurant_id": "rest-9a21c4",
       "status": "visited",
-      "visited_at": "2026-11-20T12:30:00Z",
-      "note": "四人聚餐，微辣合适"
+      "blogger_name": "小满探店",
+      "visited_at": "2026-11-22T00:00:00Z",
+      "rating": 4,
+      "review": "环境安静，靠窗位置适合聊天，人均比菜单预估略高。",
+      "video": {
+        "platform": "bilibili",
+        "title": "巷里川小馆 探店｜小满探店",
+        "url": "https://search.bilibili.com/all?keyword=%E5%B7%B7%E9%87%8C%E5%B7%9D%E5%B0%8F%E9%A6%86%20%E6%8E%A2%E5%BA%97",
+        "cover_url": null,
+        "published_at": "2026-11-22T12:00:00Z",
+        "duration_s": 642
+      }
     }
   ]
 }
 ```
 
-P1 扩展计划：探店记录在现有 `status`、`visited_at`、`note` 基础上增加
-`blogger_name`、`review` 和 `video` 元数据。`video` 只保存 `platform`、
-`title`、`url`、`cover_url`、`published_at`、`duration_s`，不保存视频文件。
-当前版本尚未返回这些扩展字段，前端不得提前依赖。
+`video` 只保存 `platform`、`title`、`url`、`cover_url`、`published_at`、`duration_s`，
+不保存视频文件。当前种子数据使用 B 站搜索页链接，正式接入内容 Provider 后再替换为可验证的原视频地址。
 
 ### 12.2 更新餐馆状态
 

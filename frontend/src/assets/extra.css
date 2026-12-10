@@ -591,3 +591,170 @@ input[type='range'] {
     padding-right: 14px;
   }
 }
+
+/* 高德地图与探店记录 */
+.amap-host {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+.amap-pin {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: var(--rail);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 4px 12px rgba(92, 64, 51, 0.32);
+  cursor: pointer;
+}
+
+.amap-pin.is-active {
+  background: var(--accent);
+}
+
+.amap-user-dot {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border: 3px solid #fff;
+  border-radius: 50%;
+  background: #3f7cff;
+  box-shadow: 0 0 0 4px rgba(63, 124, 255, 0.18);
+}
+
+.visit-block {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+
+.visit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.visit-head strong {
+  font-size: 12px;
+}
+
+.visit-head span {
+  color: var(--muted);
+  font-size: 9.5px;
+}
+
+.visit-empty {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.visit-list {
+  display: grid;
+  gap: 7px;
+  max-height: 210px;
+  margin-top: 8px;
+  padding-right: 2px;
+  overflow-y: auto;
+}
+
+.visit-card {
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.visit-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+}
+
+.visit-meta strong {
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.visit-meta span {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.visit-card p {
+  margin: 5px 0 0;
+  color: var(--ink-2);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.visit-video {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 6px;
+  border-radius: 4px;
+  background: var(--surface-soft);
+  color: var(--ink);
+  font-size: 10px;
+  text-decoration: none;
+}
+
+.visit-video small {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.visit-play {
+  color: var(--accent);
+  font-size: 9px;
+}
+
+.visit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.visit-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.visit-actions button .icon {
+  width: 11px;
+  height: 11px;
+}
+
+.visit-actions button.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+}
+
+.visit-origin {
+  margin-left: auto;
+  color: var(--accent-dark);
+  font-size: 10px;
+  text-decoration: none;
+  border-bottom: 1px solid currentColor;
+}
