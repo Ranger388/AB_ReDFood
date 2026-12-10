@@ -1,4 +1,5 @@
 import json
+import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
@@ -28,6 +29,7 @@ from mainapp.providers import (
     ProviderTimeout,
     ProviderUnavailable,
 )
+from mainapp.services.agent_graph import RECOMMENDATION_GRAPH
 from mainapp.services.auth import issue_tokens
 from mainapp.services.feedback_signals import feedback_signals
 from mainapp.services.profile import ensure_profile
@@ -311,6 +313,105 @@ class ProfileConstraintTests(ApiBaseTest):
 
 
 class RecommendationTests(ApiBaseTest):
+    def test_langgraph_routes_both_branches_in_one_parallel_step(self):
+        chunks = list(
+            RECOMMENDATION_GRAPH.stream(
+                {
+                    "user": self.user,
+                    "payload": {
+                        "query": "今晚要么在家做，要么附近吃，帮我决定",
+                        "options": {
+                            "max_recipes": 2,
+                            "max_restaurants": 2,
+                            "include_content": True,
+                        },
+                    },
+                    "request_id": "req_graph_parallel",
+                    "conversation_id": "conv_graph_parallel",
+                    "query": "今晚要么在家做，要么附近吃，帮我决定",
+                },
+                stream_mode=["tasks", "updates"],
+            )
+        )
+        starts = [
+            data["name"]
+            for mode, data in chunks
+            if mode == "tasks"
+            and "input" in data
+            and "result" not in data
+            and "error" not in data
+        ]
+        branch_starts = [
+            starts.index("recipe_agent"),
+            starts.index("restaurant_agent"),
+        ]
+        first_branch_update = next(
+            index
+            for index, (mode, data) in enumerate(chunks)
+            if mode == "updates"
+            and (
+                "recipe_agent" in data
+                or "restaurant_agent" in data
+            )
+        )
+        self.assertLess(max(branch_starts), first_branch_update)
+
+    def test_langgraph_both_trace_order_is_deterministic(self):
+        response = self.post_json(
+            "/api/v1/recommend",
+            {
+                "query": "今晚要么在家做，要么附近吃，帮我决定",
+                "options": {"max_recipes": 2, "max_restaurants": 2},
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        agents = [item["agent"] for item in response.json()["trace"]]
+        self.assertEqual(
+            agents,
+            [
+                "supervisor",
+                "intent",
+                "profile",
+                "health_constraint",
+                "location",
+                "recipe_retrieval",
+                "restaurant_retrieval",
+                "ranking",
+                "explanation",
+            ],
+        )
+
+    def test_langgraph_restaurant_fallback_retries_provider(self):
+        with patch(
+            "mainapp.services.agent_graph.restaurant_provider_pois",
+            side_effect=ProviderTimeout("地图超时", provider="map"),
+        ) as provider:
+            response = self.post_json(
+                "/api/v1/recommend",
+                {
+                    "query": "附近川菜",
+                    "options": {"max_recipes": 0, "max_restaurants": 2},
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(provider.call_count, 2)
+        data = response.json()
+        self.assertTrue(data["degraded"])
+        self.assertGreaterEqual(len(data["restaurants"]), 1)
+        self.assertEqual(
+            [item["agent"] for item in data["trace"]],
+            [
+                "supervisor",
+                "intent",
+                "profile",
+                "health_constraint",
+                "location",
+                "restaurant_retrieval",
+                "ranking",
+                "explanation",
+            ],
+        )
+
     def test_recipe_recommendation(self):
         response = self.post_json(
             "/api/v1/recommend",
@@ -415,6 +516,98 @@ class RecommendationTests(ApiBaseTest):
         self.assertGreaterEqual(len(data["restaurants"]), 1)
         self.assertEqual(data["map_state"]["reason"], "provider_timeout")
 
+    @override_settings(RECOMMENDATION_NODE_BUDGETS={"recipe_agent": 0.0})
+    def test_recipe_branch_timeout_degrades_to_restaurant_only(self):
+        response = self.post_json(
+            "/api/v1/recommend",
+            {
+                "query": "今晚要么在家做，要么附近吃，帮我决定",
+                "options": {"max_recipes": 2, "max_restaurants": 2},
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["recipes"], [])
+        self.assertGreaterEqual(len(data["restaurants"]), 1)
+        recipe_errors = [
+            item for item in data["partial_errors"] if item["provider"] == "recipe"
+        ]
+        self.assertEqual(recipe_errors[0]["code"], "NODE_TIMEOUT")
+        recipe_trace = [
+            item for item in data["trace"] if item["agent"] == "recipe_retrieval"
+        ]
+        self.assertEqual(recipe_trace[0]["status"], "error")
+        self.assertIn("超时", recipe_trace[0]["detail"])
+        self.assertFalse(data["degraded"])
+
+    @override_settings(RECOMMENDATION_NODE_BUDGETS={"restaurant_agent": 0.0})
+    def test_restaurant_branch_timeout_falls_back_to_seed(self):
+        response = self.post_json(
+            "/api/v1/recommend",
+            {
+                "query": "附近川菜",
+                "options": {"max_recipes": 0, "max_restaurants": 3},
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data["degraded"])
+        self.assertEqual(data["degraded_reasons"][0]["code"], "NODE_TIMEOUT")
+        self.assertIn("节点超时", data["degraded_reasons"][0]["message"])
+        self.assertEqual(data["map_state"]["reason"], "provider_timeout")
+        self.assertGreaterEqual(len(data["restaurants"]), 1)
+
+    @override_settings(RECOMMENDATION_NODE_BUDGETS={"content": 0.0})
+    def test_content_timeout_keeps_restaurants(self):
+        response = self.post_json(
+            "/api/v1/recommend",
+            {
+                "query": "附近川菜",
+                "options": {"max_recipes": 0, "max_restaurants": 2},
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertGreaterEqual(len(data["restaurants"]), 1)
+        self.assertTrue(
+            all(item["content_links"] == [] for item in data["restaurants"])
+        )
+        content_errors = [
+            item
+            for item in data["partial_errors"]
+            if item["provider"] == "content"
+        ]
+        self.assertEqual(content_errors[0]["code"], "NODE_TIMEOUT")
+        self.assertFalse(data["degraded"])
+
+    @override_settings(RECOMMENDATION_NODE_BUDGETS={"recipe_agent": 0.0})
+    def test_sse_marks_timed_out_node_and_partial_status(self):
+        response = self.client.post(
+            "/api/v1/chat/stream",
+            data=json.dumps(
+                {
+                    "query": "今晚要么在家做，要么附近吃，帮我决定",
+                    "options": {"max_recipes": 2, "max_restaurants": 1},
+                }
+            ),
+            content_type="application/json",
+            HTTP_ACCEPT="text/event-stream",
+            **self.auth_headers(),
+        )
+        body = b"".join(response.streaming_content).decode("utf-8")
+        self.assertIn(
+            '"agent":"recipe_retrieval","label":"食谱检索","status":"error"',
+            body,
+        )
+        self.assertIn('"status":"partial"', body)
+        events = [
+            line.removeprefix("event: ")
+            for line in body.splitlines()
+            if line.startswith("event: ")
+        ]
+        self.assertEqual(events[-1], "done")
+        self.assertIn("result", events)
+
     def test_sse_event_order(self):
         response = self.client.post(
             "/api/v1/chat/stream",
@@ -449,6 +642,201 @@ class RecommendationTests(ApiBaseTest):
             events.index("done"),
         ]
         self.assertEqual(positions, sorted(positions))
+
+    def test_sse_agent_status_streams_before_graph_completes(self):
+        from mainapp.services import agent_graph as graph_module
+
+        release = threading.Event()
+        real = graph_module.build_decision_summary
+
+        def blocked(*args, **kwargs):
+            release.wait(10)
+            return real(*args, **kwargs)
+
+        timer = threading.Timer(8, release.set)
+        timer.start()
+        try:
+            with patch(
+                "mainapp.services.agent_graph.build_decision_summary",
+                side_effect=blocked,
+            ):
+                response = self.client.post(
+                    "/api/v1/chat/stream",
+                    data=json.dumps(
+                        {
+                            "query": "在家做个低脂川菜",
+                            "options": {"max_recipes": 1, "max_restaurants": 0},
+                        }
+                    ),
+                    content_type="application/json",
+                    HTTP_ACCEPT="text/event-stream",
+                    **self.auth_headers(),
+                )
+                self.assertEqual(response.status_code, 200)
+                frames = iter(response.streaming_content)
+                seen_running = False
+                for raw in frames:
+                    text = raw.decode("utf-8")
+                    if (
+                        '"agent":"explanation"' in text
+                        and '"status":"running"' in text
+                    ):
+                        seen_running = True
+                        break
+                    self.assertNotIn("event: result", text)
+                self.assertTrue(seen_running, "流中缺少 explanation 的 running 事件")
+                self.assertFalse(
+                    release.is_set(),
+                    "agent_status 必须在图执行结束前推送",
+                )
+                release.set()
+                rest = b"".join(frames).decode("utf-8")
+        finally:
+            timer.cancel()
+            release.set()
+
+        self.assertIn("event: result", rest)
+        self.assertIn("event: done", rest)
+
+    def test_sse_unexpected_error_marks_session_failed(self):
+        with patch(
+            "mainapp.services.agent_graph.build_decision_summary",
+            side_effect=RuntimeError("boom"),
+        ):
+            response = self.client.post(
+                "/api/v1/chat/stream",
+                data=json.dumps(
+                    {
+                        "query": "在家做个低脂川菜",
+                        "options": {"max_recipes": 1, "max_restaurants": 0},
+                    }
+                ),
+                content_type="application/json",
+                HTTP_ACCEPT="text/event-stream",
+                **self.auth_headers(),
+            )
+            self.assertEqual(response.status_code, 200)
+            with self.assertLogs(
+                "mainapp.services.recommendation",
+                level="ERROR",
+            ):
+                body = b"".join(response.streaming_content).decode("utf-8")
+
+        events = [
+            line.removeprefix("event: ")
+            for line in body.splitlines()
+            if line.startswith("event: ")
+        ]
+        self.assertIn("error", events)
+        self.assertEqual(events[-1], "done")
+        self.assertLess(events.index("error"), len(events) - 1)
+        self.assertIn('"status":"failed"', body)
+
+        session = RecommendationSession.objects.get(status="failed")
+        self.assertEqual(session.result_snapshot, {})
+        self.assertIn(str(session.id), body)
+
+    def test_sse_marks_inactive_branch_skipped(self):
+        response = self.client.post(
+            "/api/v1/chat/stream",
+            data=json.dumps(
+                {
+                    "query": "在家做个低脂川菜",
+                    "options": {"max_recipes": 1, "max_restaurants": 0},
+                }
+            ),
+            content_type="application/json",
+            HTTP_ACCEPT="text/event-stream",
+            **self.auth_headers(),
+        )
+        body = b"".join(response.streaming_content).decode("utf-8")
+        self.assertIn(
+            '"agent":"restaurant_retrieval","label":"餐馆检索","status":"skipped"',
+            body,
+        )
+
+    def test_sse_replays_completed_session_for_same_request_id(self):
+        payload = {
+            "query": "今晚附近吃",
+            "options": {"max_recipes": 0, "max_restaurants": 2},
+            "client_request_id": "sse-replay-1",
+        }
+        first = self.client.post(
+            "/api/v1/chat/stream",
+            data=json.dumps(payload),
+            content_type="application/json",
+            HTTP_ACCEPT="text/event-stream",
+            **self.auth_headers(),
+        )
+        b"".join(first.streaming_content)
+
+        second = self.client.post(
+            "/api/v1/chat/stream",
+            data=json.dumps(payload),
+            content_type="application/json",
+            HTTP_ACCEPT="text/event-stream",
+            **self.auth_headers(),
+        )
+        second_body = b"".join(second.streaming_content).decode("utf-8")
+
+        self.assertEqual(
+            RecommendationSession.objects.filter(
+                client_request_id="sse-replay-1"
+            ).count(),
+            1,
+        )
+        session = RecommendationSession.objects.get(
+            client_request_id="sse-replay-1"
+        )
+        self.assertIn(str(session.id), second_body)
+        self.assertIn("event: agent_status", second_body)
+        self.assertIn("event: result", second_body)
+        self.assertEqual(
+            [
+                line.removeprefix("event: ")
+                for line in second_body.splitlines()
+                if line.startswith("event: ")
+            ][-1],
+            "done",
+        )
+
+    def test_sse_failed_session_can_retry_with_same_request_id(self):
+        payload = {
+            "query": "在家做个低脂川菜",
+            "options": {"max_recipes": 1, "max_restaurants": 0},
+            "client_request_id": "retry-after-fail",
+        }
+        with patch(
+            "mainapp.services.agent_graph.build_decision_summary",
+            side_effect=RuntimeError("boom"),
+        ):
+            first = self.client.post(
+                "/api/v1/chat/stream",
+                data=json.dumps(payload),
+                content_type="application/json",
+                HTTP_ACCEPT="text/event-stream",
+                **self.auth_headers(),
+            )
+            with self.assertLogs(
+                "mainapp.services.recommendation",
+                level="ERROR",
+            ):
+                b"".join(first.streaming_content)
+
+        second = self.client.post(
+            "/api/v1/chat/stream",
+            data=json.dumps(payload),
+            content_type="application/json",
+            HTTP_ACCEPT="text/event-stream",
+            **self.auth_headers(),
+        )
+        body = b"".join(second.streaming_content).decode("utf-8")
+
+        sessions = RecommendationSession.objects.filter(
+            client_request_id="retry-after-fail"
+        )
+        self.assertEqual(sessions.count(), 2)
+        self.assertIn('"status":"completed"', body)
 
     def test_history_detail_keeps_snapshot(self):
         response = self.post_json(
@@ -633,7 +1021,7 @@ class RecommendationTests(ApiBaseTest):
 
     def test_content_failure_is_partial_error(self):
         with patch(
-            "mainapp.services.recommendation.get_content_provider",
+            "mainapp.services.agent_graph.get_content_provider",
             side_effect=ProviderUnavailable(
                 "content unavailable",
                 provider="content",

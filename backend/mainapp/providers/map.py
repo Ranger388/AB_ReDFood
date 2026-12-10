@@ -32,6 +32,7 @@ class MapProvider(Protocol):
         radius_m: int,
         *,
         limit: int = 40,
+        timeout: float | None = None,
     ) -> list[PoiRecord]:
         ...
 
@@ -139,6 +140,7 @@ class MockMapProvider:
         radius_m: int,
         *,
         limit: int = 40,
+        timeout: float | None = None,
     ) -> list[PoiRecord]:
         terms = [term for term in re.split(r"\s+", query.strip()) if term]
         matches: list[tuple[int, PoiRecord]] = []
@@ -212,7 +214,7 @@ class AmapMapProvider:
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
         return f"amap:{prefix}:{digest}"
 
-    def _get_json(self, path: str, params: dict) -> dict:
+    def _get_json(self, path: str, params: dict, timeout: float | None = None) -> dict:
         if not self.key:
             raise ProviderUnavailable("高德 Web 服务 key 未配置", provider="amap")
         query = urlencode({**params, "key": self.key, "output": "json"})
@@ -221,7 +223,7 @@ class AmapMapProvider:
             headers={"User-Agent": "ReDFood/0.1"},
         )
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with urlopen(request, timeout=timeout or self.timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except (HTTPError, URLError, TimeoutError) as exc:
             raise ProviderTimeout("高德服务请求超时", provider="amap") from exc
@@ -242,6 +244,7 @@ class AmapMapProvider:
         radius_m: int,
         *,
         limit: int = 40,
+        timeout: float | None = None,
     ) -> list[PoiRecord]:
         safe_limit = max(1, min(limit, 50))
         params = {
@@ -264,7 +267,7 @@ class AmapMapProvider:
         seen: set[str] = set()
         for page in range(1, 3):
             params["page"] = page
-            payload = self._get_json("/place/around", params)
+            payload = self._get_json("/place/around", params, timeout=timeout)
             raw_items = payload.get("pois") or []
             for raw in raw_items:
                 poi = self._parse_poi(raw)

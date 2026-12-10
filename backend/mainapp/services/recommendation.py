@@ -1,10 +1,12 @@
 import hashlib
 import json
+import logging
 import time
 import uuid
-from datetime import UTC, datetime, timedelta
+from collections.abc import Iterator
+from datetime import timedelta
 
-from django.db import transaction
+from django.db import close_old_connections, transaction
 from django.utils import timezone
 
 from mainapp.exceptions import ApiError
@@ -13,37 +15,11 @@ from mainapp.models import (
     Message,
     RecommendationItem,
     RecommendationSession,
-    Restaurant,
-)
-from mainapp.providers import (
-    GeoPoint,
-    ProviderError,
-    get_content_provider,
-    haversine_m,
 )
 
-from .explanation import (
-    decision_summary as build_decision_summary,
-)
-from .explanation import (
-    recipe_reason,
-    restaurant_reason,
-)
-from .feedback_signals import feedback_signals, restaurant_state_signals
-from .geo import resolve_location
-from .intent import detect_intent
-from .payloads import (
-    map_state,
-    profile_payload,
-    recipe_payload,
-    recommendation_result,
-    restaurant_payload,
-    trace_event,
-)
-from .profile import ensure_profile
-from .ranking import rank_recipes, rank_restaurants
-from .retrieval import recipe_candidates, restaurant_candidates
-from .rules import active_constraints, apply_hard_constraints, constraint_codes
+from .agent_graph import iter_graph_events
+
+logger = logging.getLogger(__name__)
 
 
 def _fingerprint(payload: dict) -> str:
@@ -85,54 +61,13 @@ def _conversation_for(user, conversation_id: str | None) -> Conversation:
     )
 
 
-def _fallback_restaurants(
-    query: str,
-    slots: dict,
-    location: GeoPoint,
-    radius_m: int,
-    limit: int,
-) -> list[dict]:
-    results = []
-    for restaurant in Restaurant.objects.all()[:160]:
-        distance = haversine_m(
-            location,
-            GeoPoint(restaurant.lat, restaurant.lng, source="poi"),
-        )
-        if distance <= radius_m:
-            results.append(
-                {
-                    "restaurant": restaurant,
-                    "distance_m": distance,
-                    "semantic": 0.35,
-                }
-            )
-    results.sort(key=lambda item: item["distance_m"])
-    return results[:limit]
+def begin_recommendation(user, payload: dict) -> dict:
+    """幂等预检并分配会话标识。
 
+    该函数在返回 StreamingHttpResponse 之前调用，因此 404/409 这类预检错误
+    仍能以普通 JSON 错误响应返回，而不是半截 SSE 流。
+    """
 
-def _trace(
-    trace: list[dict],
-    agent: str,
-    label: str,
-    detail: str,
-    started: datetime,
-    duration_ms: int,
-) -> None:
-    trace.append(
-        trace_event(
-            agent,
-            label,
-            "done",
-            detail,
-            started_at=started,
-            ended_at=datetime.now(UTC),
-            duration_ms=duration_ms,
-        )
-    )
-
-
-def run_recommendation(user, payload: dict, *, request_id: str) -> dict:
-    total_started = time.perf_counter()
     fingerprint = _fingerprint(payload)
     client_request_id = payload.get("client_request_id") or None
 
@@ -142,7 +77,7 @@ def run_recommendation(user, payload: dict, *, request_id: str) -> dict:
             user=user,
             client_request_id=client_request_id,
             created_at__gte=window_start,
-        ).first()
+        ).exclude(status="failed").first()
         if existing:
             if existing.request_fingerprint != fingerprint:
                 raise ApiError(
@@ -151,326 +86,78 @@ def run_recommendation(user, payload: dict, *, request_id: str) -> dict:
                     status_code=409,
                 )
             return {
-                "session": existing,
-                "result": existing.result_snapshot,
-                "trace": existing.result_snapshot.get("trace", []),
-                "replay": True,
+                "session_id": str(existing.id),
+                "conversation": existing.conversation,
+                "query": existing.query,
+                "fingerprint": fingerprint,
+                "client_request_id": client_request_id,
+                "replay": existing,
+                "started_at": time.perf_counter(),
             }
 
-    profile = ensure_profile(user)
-    constraints = list(active_constraints(user))
     conversation = _conversation_for(user, payload.get("conversation_id"))
     query = payload["query"].strip()
     if not conversation.title:
         conversation.title = query[:30]
         conversation.save(update_fields=["title", "updated_at"])
 
-    trace: list[dict] = []
-    timings: dict[str, int] = {
-        "intent_ms": 0,
-        "profile_ms": 0,
-        "recipe_ms": 0,
-        "restaurant_ms": 0,
-        "geo_ms": 0,
-        "ranking_ms": 0,
-        "explain_ms": 0,
-        "total_ms": 0,
+    return {
+        "session_id": str(uuid.uuid4()),
+        "conversation": conversation,
+        "query": query,
+        "fingerprint": fingerprint,
+        "client_request_id": client_request_id,
+        "replay": None,
+        "started_at": time.perf_counter(),
     }
-    degraded_reasons: list[dict] = []
-    partial_errors: list[dict] = []
 
-    started = datetime.now(UTC)
-    start = time.perf_counter()
-    intent = detect_intent(
-        query,
-        client_context=payload.get("client_context"),
-        options=payload.get("options"),
-    )
-    timings["intent_ms"] = int((time.perf_counter() - start) * 1000)
-    _trace(
-        trace,
-        "supervisor",
-        "Supervisor",
-        "确定执行计划",
-        started,
-        timings["intent_ms"],
-    )
-    _trace(
-        trace,
-        "intent",
-        "意图路由",
-        f"{intent.intent} · 置信度 {intent.confidence:.2f}",
-        started,
-        timings["intent_ms"],
-    )
 
-    started = datetime.now(UTC)
-    start = time.perf_counter()
-    profile_snapshot = profile_payload(profile, constraints)
-    timings["profile_ms"] = int((time.perf_counter() - start) * 1000)
-    _trace(
-        trace,
-        "profile",
-        "用户画像",
-        "已加载口味、预算与人数偏好",
-        started,
-        timings["profile_ms"],
-    )
-    _trace(
-        trace,
-        "health_constraint",
-        "健康约束",
-        f"启用 {len([c for c in constraints if c.active])} 项约束",
-        started,
-        timings["profile_ms"],
-    )
+def _initial_state(user, payload: dict, request_id: str, prepared: dict) -> dict:
+    return {
+        "user": user,
+        "payload": payload,
+        "request_id": request_id,
+        "conversation_id": prepared["conversation"].session_key,
+        "query": prepared["query"],
+    }
 
-    started = datetime.now(UTC)
-    start = time.perf_counter()
-    location, location_fallback = resolve_location(payload.get("location"), profile)
-    timings["geo_ms"] = int((time.perf_counter() - start) * 1000)
-    _trace(
-        trace,
-        "location",
-        "位置感知",
-        "使用画像位置" if location_fallback else "使用浏览器定位",
-        started,
-        timings["geo_ms"],
-    )
 
-    slots = intent.slots
-    radius_m = int(slots.get("radius_m") or profile.default_radius_m)
-    recipes: list[dict] = []
-    restaurants: list[dict] = []
-    constraints_applied = constraint_codes(constraints)
-    if intent.intent in {"recipe", "both"} and slots["max_recipes"] > 0:
-        started = datetime.now(UTC)
-        start = time.perf_counter()
-        candidates = recipe_candidates(query, slots)
-        kept, excluded = apply_hard_constraints(
-            [candidate["recipe"] for candidate in candidates],
-            constraints,
-        )
-        semantic_by_id = {
-            candidate["recipe"].pk: candidate["semantic"]
-            for candidate in candidates
-        }
-        rank_input = [
-            {
-                "recipe": item["recipe"],
-                "semantic": semantic_by_id.get(item["recipe"].pk, 0.45),
-            }
-            for item in kept
-        ]
-        rank_start = time.perf_counter()
-        recipe_feedback = feedback_signals(user, "recipe")
-        ranked = rank_recipes(
-            rank_input,
-            profile,
-            constraints,
-            slots,
-            slots["max_recipes"],
-            feedback=recipe_feedback,
-        )
-        timings["ranking_ms"] += int(
-            (time.perf_counter() - rank_start) * 1000
-        )
-        for item in ranked:
-            recipe = item["recipe"]
-            recipes.append(
-                recipe_payload(
-                    recipe,
-                    score=item["score"],
-                    breakdown=item["breakdown"],
-                    reason=recipe_reason(recipe, profile, constraints),
-                    constraints=constraints,
-                )
-            )
-        timings["recipe_ms"] = int((time.perf_counter() - start) * 1000)
-        _trace(
-            trace,
-            "recipe_retrieval",
-            "食谱检索",
-            f"召回 {len(candidates)} 条，硬约束排除 {len(excluded)} 条",
-            started,
-            timings["recipe_ms"],
-        )
-
-    if intent.intent in {"restaurant", "both"} and slots["max_restaurants"] > 0:
-        started = datetime.now(UTC)
-        start = time.perf_counter()
-        try:
-            candidates = restaurant_candidates(
-                query,
-                slots,
-                location,
-                radius_m=radius_m,
-                limit=40,
-            )
-        except ProviderError as exc:
-            degraded_reasons.append(
-                {
-                    "code": exc.code,
-                    "provider": "map",
-                    "message": "地图服务暂不可用，已切换到本地种子数据",
-                    "cache_age_s": None,
-                }
-            )
-            candidates = _fallback_restaurants(
-                query,
-                slots,
-                location,
-                radius_m,
-                40,
-            )
-
-        rank_start = time.perf_counter()
-        restaurant_feedback = feedback_signals(user, "restaurant")
-        restaurant_feedback["direct"].update(
-            {
-                item_id: restaurant_feedback["direct"].get(item_id, 0.0) + delta
-                for item_id, delta in restaurant_state_signals(user).items()
-            }
-        )
-        ranked = rank_restaurants(
-            candidates,
-            profile,
-            slots,
-            slots["max_restaurants"],
-            feedback=restaurant_feedback,
-        )
-        timings["ranking_ms"] += int(
-            (time.perf_counter() - rank_start) * 1000
-        )
-        for item in ranked:
-            restaurant = item["restaurant"]
-            content_links = []
-            if slots.get("include_content"):
-                try:
-                    content_links = get_content_provider().search(
-                        "restaurant",
-                        f"rest-{restaurant.pk}",
-                        f"{restaurant.name} {restaurant.category}",
-                    )
-                except ProviderError as exc:
-                    partial_errors.append(
-                        {
-                            "code": exc.code,
-                            "provider": "content",
-                            "message": "内容链接暂不可用，推荐结果不受影响",
-                            "recoverable": True,
-                        }
-                    )
-            restaurants.append(
-                restaurant_payload(
-                    restaurant,
-                    distance_m=item["distance_m"],
-                    score=item["score"],
-                    breakdown=item["breakdown"],
-                    reason=restaurant_reason(
-                        restaurant,
-                        item["distance_m"],
-                        slots.get("budget_per_person"),
-                    ),
-                    content_links=content_links,
-                )
-            )
-        timings["restaurant_ms"] = int((time.perf_counter() - start) * 1000)
-        _trace(
-            trace,
-            "restaurant_retrieval",
-            "餐馆检索",
-            f"半径 {radius_m} 米，返回 {len(restaurants)} 家",
-            started,
-            timings["restaurant_ms"],
-        )
-
-    started = datetime.now(UTC)
-    start = time.perf_counter()
-    decision = build_decision_summary(
-        intent.intent,
-        len(recipes),
-        len(restaurants),
-    )
-    timings["explain_ms"] = int((time.perf_counter() - start) * 1000)
-    _trace(
-        trace,
-        "ranking",
-        "个性化排序",
-        "硬过滤后完成加权与 MMR 多样性重排",
-        started,
-        timings["ranking_ms"],
-    )
-    _trace(
-        trace,
-        "explanation",
-        "推荐解释",
-        "已生成可追溯理由",
-        started,
-        timings["explain_ms"],
-    )
-
-    total_ms = int((time.perf_counter() - total_started) * 1000)
-    timings["total_ms"] = total_ms
-    degraded = bool(degraded_reasons)
-    map_reason = None
-    if degraded_reasons:
-        map_reason = {
-            "MAP_KEY_MISSING": "map_key_missing",
-            "PROVIDER_TIMEOUT": "provider_timeout",
-            "PROVIDER_UNAVAILABLE": "provider_timeout",
-        }.get(degraded_reasons[0]["code"], "provider_timeout")
-    result = recommendation_result(
-        session_id="pending",
-        request_id=request_id,
-        conversation_id=conversation.session_key,
-        intent=intent.intent,
-        confidence=intent.confidence,
-        decision=decision,
-        location_fallback=location_fallback,
-        degraded=degraded,
-        degraded_reasons=degraded_reasons,
-        partial_errors=partial_errors,
-        constraints_applied=constraints_applied,
-        timings=timings,
-        recipes=recipes,
-        restaurants=restaurants,
-        trace=trace,
-        map_payload=map_state(map_reason),
-        generated_at=timezone.now(),
-    )
+def _persist_result(user, prepared: dict, graph_state: dict) -> RecommendationSession:
+    result = graph_state["result"]
+    total_ms = int((time.perf_counter() - prepared["started_at"]) * 1000)
+    result["timings"]["total_ms"] = total_ms
+    result["session_id"] = prepared["session_id"]
+    result["conversation_id"] = prepared["conversation"].session_key
 
     with transaction.atomic():
         session = RecommendationSession.objects.create(
+            id=prepared["session_id"],
             user=user,
-            conversation=conversation,
-            client_request_id=client_request_id,
-            request_fingerprint=fingerprint,
-            query=query,
-            title=query[:30],
-            intent=intent.intent,
-            confidence=intent.confidence,
-            result_count=len(recipes) + len(restaurants),
-            degraded=degraded,
+            conversation=prepared["conversation"],
+            client_request_id=prepared["client_request_id"],
+            request_fingerprint=prepared["fingerprint"],
+            query=prepared["query"],
+            title=prepared["query"][:30],
+            intent=result["intent"],
+            confidence=result["confidence"],
+            result_count=len(result["recipes"]) + len(result["restaurants"]),
+            degraded=result["degraded"],
             latency_ms=total_ms,
-            status="partial" if degraded else "completed",
+            status=_result_status(result),
             result_snapshot=result,
-            profile_snapshot=profile_snapshot,
+            profile_snapshot=graph_state["profile_snapshot"],
             constraint_snapshot=[
                 {
                     "code": constraint.code,
                     "severity": constraint.severity,
                     "active": constraint.active,
                 }
-                for constraint in constraints
+                for constraint in graph_state["constraints"]
             ],
         )
-        result["session_id"] = str(session.id)
-        session.result_snapshot = result
-        session.save(update_fields=["result_snapshot"])
 
         rank = 1
-        for item in recipes:
+        for item in result["recipes"]:
             RecommendationItem.objects.create(
                 session=session,
                 rank=rank,
@@ -482,7 +169,7 @@ def run_recommendation(user, payload: dict, *, request_id: str) -> dict:
                 evidence=item["evidence"],
             )
             rank += 1
-        for item in restaurants:
+        for item in result["restaurants"]:
             RecommendationItem.objects.create(
                 session=session,
                 rank=rank,
@@ -496,19 +183,234 @@ def run_recommendation(user, payload: dict, *, request_id: str) -> dict:
             rank += 1
 
         Message.objects.create(
-            conversation=conversation,
+            conversation=prepared["conversation"],
             role="user",
-            content=query,
+            content=prepared["query"],
         )
         Message.objects.create(
-            conversation=conversation,
+            conversation=prepared["conversation"],
             role="assistant",
-            content=decision,
+            content=result["decision_summary"],
         )
 
+    return session
+
+
+def _persist_failure(user, prepared: dict) -> None:
+    try:
+        RecommendationSession.objects.create(
+            id=prepared["session_id"],
+            user=user,
+            conversation=prepared["conversation"],
+            client_request_id=prepared["client_request_id"],
+            request_fingerprint=prepared["fingerprint"],
+            query=prepared["query"],
+            title=prepared["query"][:30],
+            status="failed",
+            latency_ms=int((time.perf_counter() - prepared["started_at"]) * 1000),
+        )
+    except Exception:
+        logger.exception("failed to persist failed recommendation session")
+
+
+def _session_frame(prepared: dict, request_id: str) -> dict:
+    return {
+        "event": "session",
+        "data": {
+            "session_id": prepared["session_id"],
+            "request_id": request_id,
+            "conversation_id": prepared["conversation"].session_key,
+        },
+    }
+
+
+def _intent_frame(result: dict) -> dict:
+    return {
+        "event": "intent",
+        "data": {
+            "intent": result["intent"],
+            "confidence": result["confidence"],
+            "decision_summary": result["decision_summary"],
+        },
+    }
+
+
+def _token_frames(result: dict) -> Iterator[dict]:
+    decision = result["decision_summary"]
+    for index in range(0, len(decision), 12):
+        yield {
+            "event": "token",
+            "data": {"text": decision[index : index + 12]},
+        }
+
+
+def _done_frame(result: dict, session_id: str, request_id: str) -> dict:
+    return {
+        "event": "done",
+        "data": {
+            "session_id": session_id,
+            "request_id": request_id,
+            "status": _result_status(result),
+            "timings": result["timings"],
+        },
+    }
+
+
+def _result_status(result: dict) -> str:
+    if result["degraded"] or result.get("partial_errors"):
+        return "partial"
+    return "completed"
+
+
+def _progress_frame(event: dict) -> dict | None:
+    kind = event["type"]
+    if kind == "agent_running":
+        return {
+            "event": "agent_status",
+            "data": {
+                "agent": event["agent"],
+                "label": event["label"],
+                "status": "running",
+                "detail": event["detail"],
+                "duration_ms": None,
+            },
+        }
+    if kind == "agent_skipped":
+        return {
+            "event": "agent_status",
+            "data": {
+                "agent": event["agent"],
+                "label": event["label"],
+                "status": "skipped",
+                "detail": event["detail"],
+                "duration_ms": None,
+            },
+        }
+    if kind == "agent_done":
+        return {"event": "agent_status", "data": event["event"]}
+    return None
+
+
+def _replay_events(existing: RecommendationSession, request_id: str) -> Iterator[dict]:
+    result = existing.result_snapshot
+    for trace in result.get("trace", []):
+        yield {
+            "event": "agent_status",
+            "data": {
+                "agent": trace["agent"],
+                "label": trace["label"],
+                "status": "running",
+                "detail": f"正在执行{trace['label']}",
+                "duration_ms": None,
+            },
+        }
+        yield {"event": "agent_status", "data": trace}
+    yield _intent_frame(result)
+    yield from _token_frames(result)
+    yield {"event": "result", "data": result}
+    yield _done_frame(result, str(existing.id), request_id)
+
+
+def recommendation_events(
+    user,
+    payload: dict,
+    *,
+    request_id: str,
+    prepared: dict,
+) -> Iterator[dict]:
+    """边执行边产出 SSE 事件，事件名与接口文档保持一致。"""
+
+    close_old_connections()
+    try:
+        yield _session_frame(prepared, request_id)
+
+        replay = prepared["replay"]
+        if replay is not None:
+            yield from _replay_events(replay, request_id)
+            return
+
+        final_state: dict = {}
+        try:
+            for event in iter_graph_events(
+                _initial_state(user, payload, request_id, prepared)
+            ):
+                if event["type"] == "final":
+                    final_state = event["state"]
+                    continue
+                frame = _progress_frame(event)
+                if frame is not None:
+                    yield frame
+            if not final_state:
+                raise RuntimeError("LangGraph 未返回最终状态")
+        except Exception:
+            logger.exception(
+                "recommendation graph failed",
+                extra={
+                    "request_id": request_id,
+                    "session_id": prepared["session_id"],
+                },
+            )
+            _persist_failure(user, prepared)
+            yield {
+                "event": "error",
+                "data": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "推荐生成失败，请稍后重试",
+                    "detail": {},
+                    "recoverable": False,
+                    "request_id": request_id,
+                },
+            }
+            yield {
+                "event": "done",
+                "data": {
+                    "session_id": prepared["session_id"],
+                    "request_id": request_id,
+                    "status": "failed",
+                    "timings": {},
+                },
+            }
+            return
+
+        _persist_result(user, prepared, final_state)
+        result = final_state["result"]
+        yield _intent_frame(result)
+        yield from _token_frames(result)
+        yield {"event": "result", "data": result}
+        yield _done_frame(result, prepared["session_id"], request_id)
+    finally:
+        close_old_connections()
+
+
+def run_recommendation(user, payload: dict, *, request_id: str) -> dict:
+    """非流式入口：复用同一套事件执行链路，丢弃中间进度。"""
+
+    prepared = begin_recommendation(user, payload)
+    result = None
+    failure = None
+    for event in recommendation_events(
+        user,
+        payload,
+        request_id=request_id,
+        prepared=prepared,
+    ):
+        if event["event"] == "result":
+            result = event["data"]
+        elif event["event"] == "error":
+            failure = event["data"]
+
+    if failure is not None or result is None:
+        raise ApiError(
+            "INTERNAL_ERROR",
+            "推荐生成失败，请稍后重试",
+            status_code=500,
+            detail={"request_id": request_id},
+        )
+
+    session = RecommendationSession.objects.get(pk=prepared["session_id"])
     return {
         "session": session,
         "result": result,
-        "trace": trace,
-        "replay": False,
+        "trace": result["trace"],
+        "replay": prepared["replay"] is not None,
     }

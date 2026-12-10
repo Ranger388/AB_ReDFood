@@ -123,15 +123,14 @@ def restaurant_candidates(
     *,
     radius_m: int,
     limit: int = 30,
+    provider_pois: list[PoiRecord] | None = None,
 ) -> list[dict]:
-    provider = get_map_provider()
-    provider_query = (slots.get("cuisine") or "").strip()
-    provider_pois = provider.search_pois(
-        provider_query,
-        location,
-        radius_m,
-        limit=60,
-    )
+    if provider_pois is None:
+        provider_pois = restaurant_provider_pois(
+            slots,
+            location,
+            radius_m=radius_m,
+        )
     provider_ids = {poi.poi_id for poi in provider_pois}
     if provider_pois:
         _upsert_poi_restaurants(provider_pois)
@@ -180,3 +179,20 @@ def restaurant_candidates(
 
     results.sort(key=lambda item: (-item["semantic"], item["distance_m"]))
     return results[:limit]
+
+
+def restaurant_provider_pois(
+    slots: dict,
+    location: GeoPoint,
+    *,
+    radius_m: int,
+    timeout: float | None = None,
+) -> list[PoiRecord]:
+    provider_query = (slots.get("cuisine") or "").strip()
+    return get_map_provider().search_pois(
+        provider_query,
+        location,
+        radius_m,
+        limit=60,
+        timeout=timeout,
+    )

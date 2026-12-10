@@ -1,4 +1,5 @@
 import json
+import logging
 
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
@@ -57,8 +58,14 @@ from .services.payloads import (
     visit_record_payload,
 )
 from .services.profile import ensure_profile
-from .services.recommendation import run_recommendation
+from .services.recommendation import (
+    begin_recommendation,
+    recommendation_events,
+    run_recommendation,
+)
 from .services.rules import active_constraints
+
+logger = logging.getLogger(__name__)
 
 
 def _sync_health_goals(profile) -> None:
@@ -292,7 +299,13 @@ class ServerSentEventRenderer(BaseRenderer):
     charset = "utf-8"
 
     def render(self, data, accepted_media_type=None, renderer_context=None):
-        return data
+        if data is None:
+            return b""
+        if isinstance(data, str):
+            return data
+        # 预检失败（400/401/409）时 DRF 会用同一个 renderer 渲染 JSON 错误体，
+        # 这里保证错误响应仍是合法 JSON，而不是 dict 的字符串形式。
+        return json.dumps(data, ensure_ascii=False)
 
 
 @api_view(["POST"])
@@ -302,57 +315,29 @@ def chat_stream(request):
     serializer.is_valid(raise_exception=True)
     payload = serializer.validated_data
     request_id = request_id_for(request)
-    outcome = run_recommendation(request.user, payload, request_id=request_id)
-    session = outcome["session"]
-    result = outcome["result"]
+    user = request.user
+    prepared = begin_recommendation(user, payload)
+    events = recommendation_events(
+        user,
+        payload,
+        request_id=request_id,
+        prepared=prepared,
+    )
 
     def stream():
+        finished = False
         try:
-            yield _sse_event(
-                "session",
-                {
-                    "session_id": str(session.id),
-                    "request_id": request_id,
-                    "conversation_id": session.conversation.session_key,
-                },
-            )
-            for event in outcome["trace"]:
-                yield _sse_event(
-                    "agent_status",
-                    {
-                        "agent": event["agent"],
-                        "label": event["label"],
-                        "status": "running",
-                        "detail": f"正在执行{event['label']}",
-                        "duration_ms": None,
-                    },
-                )
-                yield _sse_event("agent_status", event)
-            yield _sse_event(
-                "intent",
-                {
-                    "intent": result["intent"],
-                    "confidence": result["confidence"],
-                    "decision_summary": result["decision_summary"],
-                },
-            )
-            decision = result["decision_summary"]
-            for index in range(0, len(decision), 12):
-                yield _sse_event(
-                    "token",
-                    {"text": decision[index : index + 12]},
-                )
-            yield _sse_event("result", result)
-            yield _sse_event(
-                "done",
-                {
-                    "session_id": str(session.id),
-                    "request_id": request_id,
-                    "status": "partial" if result["degraded"] else "completed",
-                    "timings": result["timings"],
-                },
-            )
+            for event in events:
+                yield _sse_event(event["event"], event["data"])
+                if event["event"] == "done":
+                    finished = True
         except Exception:
+            logger.exception(
+                "sse chat stream failed",
+                extra={"request_id": request_id},
+            )
+            if finished:
+                return
             yield _sse_event(
                 "error",
                 {
@@ -366,7 +351,7 @@ def chat_stream(request):
             yield _sse_event(
                 "done",
                 {
-                    "session_id": str(session.id),
+                    "session_id": prepared["session_id"],
                     "request_id": request_id,
                     "status": "failed",
                     "timings": {},

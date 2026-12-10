@@ -146,6 +146,13 @@ AMAP_JS_SECURITY_CODE = env("AMAP_JS_SECURITY_CODE", default="")
 AMAP_TIMEOUT = env.float("AMAP_TIMEOUT", default=4.0)
 AMAP_DEFAULT_CITY = env("AMAP_DEFAULT_CITY", default="杭州")
 
+RECOMMENDATION_NODE_TIMEOUT = env.float("RECOMMENDATION_NODE_TIMEOUT", default=10.0)
+RECOMMENDATION_NODE_BUDGETS = {
+    "recipe_agent": env.float("RECOMMENDATION_RECIPE_BUDGET", default=6.0),
+    "restaurant_agent": env.float("RECOMMENDATION_RESTAURANT_BUDGET", default=8.0),
+    "content": env.float("RECOMMENDATION_CONTENT_BUDGET", default=5.0),
+}
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "mainapp.authentication.JWTAuthentication",

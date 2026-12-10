@@ -1,4 +1,4 @@
-# 食刻 API 契约 v1.0
+# 食刻 API 契约 v1.2
 
 本文档是前端与后端联调的接口基线。后端按本文档实现，前端按本文档接入，任何字段变更都必须同步更新本文档和前端类型定义。
 
@@ -6,7 +6,7 @@
 - 数据格式: JSON，SSE 事件使用 `text/event-stream`
 - 命名: 所有 JSON 字段使用 `snake_case`
 - 认证: JWT Bearer；演示环境允许 `X-Demo-User: demo`
-- 当前阶段: 前端已接入 `/api/v1`（推荐、SSE、画像、历史、反馈、高德地图与探店详情）；后端真实 POI/路线链路可用，`src/data/mock.ts` 已移除
+- 当前阶段: 前端已接入 `/api/v1`（推荐、SSE、画像、历史、反馈、高德地图与探店详情）；后端推荐主链路已由 LangGraph `StateGraph` 编排，SSE 已改为按节点实时推送
 - 前端路由: `/`、`/map`、`/profile`、`/sessions`、`/sessions/:id`
 
 ## 1. 通用约定
@@ -57,7 +57,7 @@ page=1&page_size=20
 
 ### 1.5 幂等
 
-- `POST /chat/stream` 和 `POST /recommend` 接受可选 `client_request_id`。同一用户 10 分钟内重复提交相同 ID，返回同一 `session_id`，不得重复创建会话。
+- `POST /chat/stream` 和 `POST /recommend` 接受可选 `client_request_id`。同一用户 10 分钟内重复提交相同 ID，返回同一 `session_id`，不得重复创建会话；状态为 `failed` 的会话不参与幂等回放，可以直接重试。
 - `POST /feedback` 以 `(user, item_type, item_id, action)` 唯一。重复提交返回 `idempotent_replay: true`。
 - 幂等键冲突但请求体不同，返回 `409 IDEMPOTENCY_CONFLICT`。
 
@@ -478,6 +478,7 @@ walking | driving | transit
 - `recipes` 和 `restaurants` 是稳定的结构化字段，不要只返回拼接好的 `items` 文本。
 - `degraded_reasons` 元素格式为 `{code, provider, message, cache_age_s}`。
 - `partial_errors` 元素格式为 `{code, provider, message, recoverable}`。
+- `partial_errors[].code` 取 Provider 错误码或 `NODE_TIMEOUT`；`NODE_TIMEOUT` 表示对应节点超出预算并已降级。
 - `map_state.provider` 取 `mock` 或 `amap`；当前开发环境默认是 `mock`，前端不得把 Mock 坐标当作真实高德结果。
 - `map_state.reason` 可为 `map_key_missing`、`provider_timeout` 或 `null`。
 - 地图不可用时，`recipes` 和 `restaurants` 仍必须返回。
@@ -723,6 +724,21 @@ session -> agent_status* -> intent -> token* -> result -> done
 
 任一阶段可插入 `error`，但最终必须发送 `done`。客户端在收到 `done` 前不得把请求视为完成。
 
+当前执行层使用 LangGraph：
+
+```text
+supervisor -> context -> [recipe_agent || restaurant_agent] -> join
+-> restaurant_finalize -> merge -> explain -> finalize
+```
+
+- `both` 场景会并行启动 `recipe_agent` 与 `restaurant_agent`。
+- 餐馆 POI 的网络检索留在并行分支；SQLite 落库、排序和内容聚合在 `restaurant_finalize` 串行完成，避免共享缓存数据库锁。
+- 餐馆 Provider 最多尝试 2 次；最终失败时回退本地种子数据并返回 `degraded=true`。
+- `trace` 始终按 `supervisor -> intent -> profile -> health_constraint -> location -> recipe/restaurant -> ranking -> explanation` 的稳定顺序返回，前端不需要处理并行完成顺序。
+- `/chat/stream` 由图执行事件驱动：节点开始时立即推送 `agent_status(running)`，节点结束时补该节点的真实 trace（`status=done`）；未调度的分支推送 `status=skipped`。
+- 同一 `client_request_id` 的重复请求仍走幂等回放，回放会在极短时间内重放已保存的 trace，不重新执行图。
+- 节点预算由 `RECOMMENDATION_NODE_BUDGETS` 控制：`recipe_agent` 超时返回空食谱并写 `partial_errors`，`restaurant_agent` 超时回退种子餐馆并置 `degraded=true`，内容聚合超时保留餐馆结果并写 `partial_errors`。超时节点的 `trace.status` 为 `error`。
+
 #### 6.1.1 session
 
 ```text
@@ -752,7 +768,10 @@ ranking
 explanation
 ```
 
-同一节点的 `running` 和 `done` 使用相同 `agent` 值。节点被跳过时发送 `skipped`。
+同一节点的 `running` 和 `done` 使用相同 `agent` 值。`running` 在图节点开始时推送，
+`done` 携带该节点的真实 `duration_ms`；当前意图下未调度的分支推送 `skipped`。
+双分支场景中，食谱与餐馆的 `running` 可以同时出现，`done` 按实际完成顺序到达，
+最终 `result.trace` 仍按稳定顺序给出完整轨迹。
 
 #### 6.1.3 intent
 
@@ -795,13 +814,15 @@ event: done
 data: {"session_id":"3e1a6f2c-1a4e-4e71-bf8a-6f1b2c3d4e5f","request_id":"req_01J8Z3K4","status":"completed","timings":{"total_ms":2100}}
 ```
 
-`status`: `completed | partial | failed`。
+`status`: `completed | partial | failed`。`degraded=true` 或 `partial_errors` 非空时返回
+`partial`；图内未预期异常返回 `failed`。
 
 #### 6.1.8 心跳
 
-当前版本先同步计算推荐结果，再按事件序列回放，不发送 `: keep-alive` 注释。前端首个事件等待超时建议设为 30 秒，不能假定服务端会周期性发送心跳。
-
-后续改为真实流式执行时，再补每 15 秒一次的 SSE 注释心跳。
+当前版本由节点事件驱动，`session` 在请求预检完成后立即返回，之后随节点执行持续推送
+`agent_status`。尚未发送 `: keep-alive` 注释心跳；单次地图 Provider 调用受
+`RECOMMENDATION_NODE_BUDGETS.restaurant_agent`（默认 8 秒，两次重试均分）与 `AMAP_TIMEOUT`
+（默认 4 秒）中更小者约束，因此事件间隔有明确上界。前端首个事件等待超时仍建议 30 秒。
 
 ### 6.2 非流式推荐
 
@@ -829,7 +850,8 @@ data: {"session_id":"3e1a6f2c-1a4e-4e71-bf8a-6f1b2c3d4e5f","request_id":"req_01J
 
 成功：`200 OK`，返回完整 `RecommendationResult`。
 
-该接口用于调试、离线评估和前端兜底，不发送 SSE。Provider 失败时仍返回 200，并通过 `degraded` 标记。
+该接口用于调试、离线评估和前端兜底，不发送 SSE。Provider 失败或节点超时时仍返回 200：
+地图失败通过 `degraded` 标记，其余分支超时写入 `partial_errors`。
 
 ## 7. 会话历史
 
@@ -1309,6 +1331,7 @@ Provider 超时但存在缓存时返回 `200`，`degraded: true`。没有任何�
 
 - `GET /api/v1/healthz` 返回 200，包含 Provider 模式。
 - `/chat/stream` 按 `session -> agent_status* -> intent -> token* -> result -> done` 顺序输出。
+- `agent_status` 由 LangGraph 节点事件驱动，在图执行结束前即可收到 `running` 与 `done`。
 - `result` 同时包含 `recipes`、`restaurants`、`degraded`、`timings` 和 `trace`。
 - 硬健康约束在打分前过滤，响应列出 `constraints_applied`。
 - 高德超时返回 `degraded=true` 和缓存结果，不返回 500。
@@ -1323,4 +1346,6 @@ Provider 超时但存在缓存时返回 `200`，`degraded: true`。没有任何�
 
 | 版本 | 日期 | 说明 |
 |---|---|---|
+| v1.2 | 2026-12-10 | `/chat/stream` 改为节点级实时 SSE，支持 running/done/skipped 与失败会话落库 |
+| v1.1 | 2026-12-10 | 推荐主链路接入 LangGraph，支持双场景并行分支、Provider 重试与降级 |
 | v1.0 | 2026-12-08 | 前端联调基线，覆盖认证、画像、SSE、推荐、历史、反馈、POI、路线和降级状态 |
